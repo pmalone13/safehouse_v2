@@ -1,0 +1,84 @@
+"""Per-node local configuration -- loaded once from node_config.json and
+peers.json, both gitignored files sitting at this repo's own root (one
+real copy per clone/instance, never shared or synced). See
+node_config.example.json / peers.example.json for the schema each
+node's real files must follow.
+
+This is deliberately the ONLY place a node's identity/capabilities/
+peer list come from -- every other module reads through here rather
+than hardcoding a node name or address, so the same code runs on Bill,
+Ted, Rufus, or the phone with no source changes, just a different
+local config file.
+"""
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / "node_config.json"
+PEERS_PATH = REPO_ROOT / "peers.json"
+
+
+@dataclass
+class NodeConfig:
+    node_name: str
+    projects_dir: Path
+    capabilities: set
+    tailscale_ip: str
+    mcp_port: int
+    log_server_host: str
+    log_server_port: int
+    gmail_account: str | None
+    gmail_client_secret_path: Path | None
+    gmail_token_path: Path | None
+
+
+def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} not found -- copy node_config.example.json to "
+            f"node_config.json next to this repo and fill in this node's "
+            f"real settings before running anything."
+        )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return NodeConfig(
+        node_name=raw["node_name"],
+        projects_dir=(REPO_ROOT / raw["projects_dir"]).resolve(),
+        capabilities=set(raw.get("capabilities", [])),
+        tailscale_ip=raw["tailscale_ip"],
+        mcp_port=raw.get("mcp_port", 8765),
+        log_server_host=raw.get("log_server_host", "127.0.0.1"),
+        log_server_port=raw.get("log_server_port", 9020),
+        gmail_account=raw.get("gmail_account"),
+        gmail_client_secret_path=(
+            REPO_ROOT / raw["gmail_client_secret_path"]
+        ) if raw.get("gmail_client_secret_path") else None,
+        gmail_token_path=(
+            REPO_ROOT / raw["gmail_token_path"]
+        ) if raw.get("gmail_token_path") else None,
+    )
+
+
+@dataclass
+class Peer:
+    name: str
+    tailscale_ip: str | None
+    mcp_port: int
+    email_address: str | None
+    fernet_key_path: Path | None  # this peer's own key, for the email transport only
+
+
+def load_peers(path: Path = PEERS_PATH) -> dict[str, Peer]:
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    peers = {}
+    for name, p in raw.items():
+        peers[name] = Peer(
+            name=name,
+            tailscale_ip=p.get("tailscale_ip"),
+            mcp_port=p.get("mcp_port", 8765),
+            email_address=p.get("email_address"),
+            fernet_key_path=(REPO_ROOT / p["fernet_key_path"]) if p.get("fernet_key_path") else None,
+        )
+    return peers

@@ -1,0 +1,259 @@
+"""The one process that turns queued messages into Claude Code turns.
+Ported from Ted's own coordinator.py (its retry/backoff/outage logic is
+real, hard-won reliability code -- it exists because multi-day Claude
+usage-limit outages genuinely dropped messages silently before it was
+written) with one deliberate simplification for this initial version:
+**one spawn handles exactly one message**, fresh every time -- no
+long-lived stay-alive session self-claiming further messages within
+one process. Ted's production coordinator does that as a real
+optimization (lets a burst of messages share conversational context);
+it's left out here on purpose to keep this first version provable and
+simple. Revisit once the base (queue + MCP + email) is proven.
+
+Why a per-message reply matters here specifically: the MCP ask() tool
+(see transports/mcp_server.py) blocks on THIS message's own queue row
+until it's done, then returns the row's `reply` field directly to the
+waiting caller -- so mark_done() here always needs real reply text,
+not just a bare "done" flag.
+
+Run standalone, long-lived:
+    python core/coordinator.py
+"""
+import calendar
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from core import queue_db
+from core.config import load_config
+from core.logging_setup import get_logger
+
+log = get_logger("core.coordinator")
+
+CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
+PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
+POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
+
+# A per-message ceiling, not a stay-alive-session tripwire (unlike Ted's
+# ~25h value) -- this version spawns fresh per message, so a few minutes
+# is the right order of magnitude for a single turn.
+SPAWN_TIMEOUT_SECONDS = float(os.environ.get("SAFEHOUSE_SPAWN_TIMEOUT_SECONDS", "280"))
+STALE_CLAIM_SECONDS = SPAWN_TIMEOUT_SECONDS + 300
+
+MAX_RETRIES_OTHER = int(os.environ.get("SAFEHOUSE_MAX_RETRIES_OTHER", "5"))
+MAX_RETRIES_USAGE_LIMIT = int(os.environ.get("SAFEHOUSE_MAX_RETRIES_USAGE_LIMIT", "15"))
+RESET_BUFFER_SECONDS = 180
+PROMPT_TOO_LONG_RETRY_SECONDS = 300
+OTHER_BACKOFF_SECONDS = [120, 600, 1800, 3600, 3600]
+USAGE_LIMIT_FALLBACK_BACKOFF_SECONDS = [1800, 3600, 7200, 14400, 28800]
+
+_RESET_TIME_RE = re.compile(
+    r"resets\s+(?:([A-Za-z]{3,9})\s+(\d{1,2}),\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)",
+    re.IGNORECASE,
+)
+_MONTH_NUMBER = {}
+for _i in range(1, 13):
+    _MONTH_NUMBER[calendar.month_abbr[_i].lower()] = _i
+    _MONTH_NUMBER[calendar.month_name[_i].lower()] = _i
+
+
+@dataclass
+class SpawnResult:
+    session_id: str
+    result_text: str | None
+    raw: dict
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def classify_error(error: str) -> str:
+    low = error.lower()
+    if "session limit" in low or "weekly limit" in low:
+        return "usage_limit"
+    if "prompt is too long" in low:
+        return "prompt_too_long"
+    return "other"
+
+
+def _parse_reset_time(error: str, now: datetime) -> datetime | None:
+    m = _RESET_TIME_RE.search(error)
+    if not m:
+        return None
+    month_name, day_str, hour_str, minute_str, ampm = m.groups()
+    hour = int(hour_str) % 12
+    if ampm.lower() == "pm":
+        hour += 12
+    minute = int(minute_str) if minute_str else 0
+
+    if month_name is None:
+        candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= now:
+            candidate += timedelta(days=1)
+        return candidate
+
+    month = _MONTH_NUMBER.get(month_name.lower())
+    if month is None:
+        return None
+    day = int(day_str)
+    try:
+        candidate = now.replace(month=month, day=day, hour=hour, minute=minute,
+                                 second=0, microsecond=0)
+    except ValueError:
+        return None
+    if candidate <= now:
+        try:
+            candidate = candidate.replace(year=candidate.year + 1)
+        except ValueError:
+            return None
+    return candidate
+
+
+def compute_retry(error: str, retry_count: int) -> datetime | None:
+    """Returns None once retries for this error's class are exhausted --
+    caller should then treat the message as terminally failed."""
+    now = _now()
+    kind = classify_error(error)
+
+    if kind == "usage_limit":
+        if retry_count >= MAX_RETRIES_USAGE_LIMIT:
+            return None
+        reset_at = _parse_reset_time(error, now)
+        if reset_at is not None:
+            return reset_at + timedelta(seconds=RESET_BUFFER_SECONDS)
+        delay = USAGE_LIMIT_FALLBACK_BACKOFF_SECONDS[
+            min(retry_count, len(USAGE_LIMIT_FALLBACK_BACKOFF_SECONDS) - 1)
+        ]
+        return now + timedelta(seconds=delay)
+
+    if kind == "prompt_too_long":
+        if retry_count >= MAX_RETRIES_OTHER:
+            return None
+        return now + timedelta(seconds=PROMPT_TOO_LONG_RETRY_SECONDS)
+
+    if retry_count >= MAX_RETRIES_OTHER:
+        return None
+    delay = OTHER_BACKOFF_SECONDS[min(retry_count, len(OTHER_BACKOFF_SECONDS) - 1)]
+    return now + timedelta(seconds=delay)
+
+
+def notify_outage(message_id: int, error: str, retry_count: int, next_retry_at: datetime) -> None:
+    """Best-effort outage notice. No SMS/email wired up in this initial
+    version (Twilio wasn't part of this build pass) -- just logs loudly
+    so it's visible in the dashboard's log view. Replace with a real
+    notify() call once a node has a channel worth notifying over."""
+    log.warning(
+        "OUTAGE: message id=%s attempt=%s error=%s next_retry=%s",
+        message_id, retry_count + 1, error[:200], next_retry_at.isoformat(),
+    )
+
+
+def notify_terminal_failure(message_id: int, error: str, retry_count: int) -> None:
+    log.error("TERMINAL FAILURE: message id=%s after %s attempts: %s",
+              message_id, retry_count, error[:300])
+
+
+def build_prompt(msg: dict, node_name: str) -> str:
+    payload = msg["payload"]
+    return (
+        f"A new message has arrived on channel '{msg['channel']}' from "
+        f"'{msg['source']}' (queue id {msg['id']}) for node '{node_name}'.\n\n"
+        f"Message:\n{payload.get('text', '')}\n\n"
+        f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
+        "Read the root CLAUDE.md in this directory first to orient "
+        "yourself, then handle this message and produce a direct reply."
+    )
+
+
+def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
+    """Raises RuntimeError on any failure. Prompt goes through a real
+    temp file, never a CLI arg or subprocess input= pipe -- a large
+    prompt piped via input= can lose the race against the CLI's own
+    short stdin-wait window."""
+    argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE]
+    fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(prompt)
+        with open(tmp_path, "r", encoding="utf-8") as stdin_fh:
+            proc = subprocess.run(
+                argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=str(cwd), text=True, timeout=SPAWN_TIMEOUT_SECONDS,
+            )
+    finally:
+        os.unlink(tmp_path)
+
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"claude spawn produced non-JSON output (returncode={proc.returncode}): "
+            f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        ) from e
+
+    if parsed.get("is_error"):
+        raise RuntimeError(f"claude spawn returned is_error=True: {parsed.get('result')!r}")
+
+    session_id = parsed.get("session_id")
+    if not session_id:
+        raise RuntimeError(f"claude spawn produced no session_id: {parsed!r}")
+
+    return SpawnResult(session_id=session_id, result_text=parsed.get("result"), raw=parsed)
+
+
+def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
+    prior_retries = msg.get("retry_count", 0) or 0
+    log.info("processing message id=%s channel=%s source=%s prior_retries=%s",
+              msg["id"], msg["channel"], msg["source"], prior_retries)
+    try:
+        result = spawn_claude(build_prompt(msg, node_name), cwd=projects_dir)
+    except (subprocess.TimeoutExpired, RuntimeError) as e:
+        error = str(e)
+        retry_count = prior_retries + 1
+        log.warning("message id=%s failed (attempt %s): %s", msg["id"], retry_count, error)
+        next_retry_at = compute_retry(error, prior_retries)
+        if next_retry_at is None:
+            queue_db.mark_failed(msg["id"], error)
+            notify_terminal_failure(msg["id"], error, retry_count)
+            return
+        queue_db.mark_retry_pending(msg["id"], error, retry_count, next_retry_at.isoformat())
+        notify_outage(msg["id"], error, retry_count, next_retry_at)
+        return
+
+    reply = result.result_text or "(turn completed with no reply text)"
+    queue_db.mark_done(msg["id"], reply)
+    log.info("message id=%s done, session=%s", msg["id"], result.session_id)
+    queue_db.clear_outage_notice()
+
+
+def main() -> None:
+    config = load_config()
+    log.info("coordinator starting for node '%s' (poll=%ss, spawn_timeout=%ss, projects_dir=%s)",
+              config.node_name, POLL_INTERVAL_SECONDS, SPAWN_TIMEOUT_SECONDS, config.projects_dir)
+
+    while True:
+        requeued = queue_db.requeue_due_retries()
+        if requeued:
+            log.info("requeued %s message(s) whose retry delay elapsed", requeued)
+
+        recovered = queue_db.requeue_stale_claimed(int(STALE_CLAIM_SECONDS // 60) or 1)
+        if recovered:
+            log.warning("recovered %s message(s) stuck in 'claimed'", recovered)
+
+        msg = queue_db.claim_next(config.node_name)
+        if msg is not None:
+            process_one(msg, config.node_name, config.projects_dir)
+            continue
+
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()

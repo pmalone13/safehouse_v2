@@ -1,0 +1,85 @@
+"""Central log-writing process -- the ONE thing that writes to disk/db
+for every other process's SocketHandler-shipped log records. Run this
+first, before anything that calls core.logging_setup.get_logger() --
+its SocketHandler silently drops records if nothing is listening yet.
+
+Standard library recipe (pickled LogRecord, 4-byte big-endian length
+prefix) -- the same wire format logging.handlers.SocketHandler has used
+unchanged for a long time, not something specific to this project.
+"""
+import logging
+import pickle
+import sqlite3
+import struct
+from pathlib import Path
+from socketserver import StreamRequestHandler, ThreadingTCPServer
+
+REPO_ROOT = Path(__file__).resolve().parent
+LOG_DIR = REPO_ROOT / "logs"
+LOG_DIR.mkdir(exist_ok=True)
+DB_PATH = REPO_ROOT / "logs.db"
+
+_FORMATTER = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+
+def _init_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS log_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            logger_name TEXT NOT NULL,
+            level TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+class LogRecordHandler(StreamRequestHandler):
+    def handle(self) -> None:
+        while True:
+            header = self.connection.recv(4)
+            if len(header) < 4:
+                break
+            size = struct.unpack(">L", header)[0]
+            chunk = self.connection.recv(size)
+            while len(chunk) < size:
+                chunk += self.connection.recv(size - len(chunk))
+            record = logging.makeLogRecord(pickle.loads(chunk))
+            self._write(record)
+
+    def _write(self, record: logging.LogRecord) -> None:
+        line = _FORMATTER.format(record) + "\n"
+        log_path = LOG_DIR / f"{record.name}.log"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(line)
+        self.server.db.execute(
+            "INSERT INTO log_entries (logger_name, level, text, created_at) VALUES (?, ?, ?, ?)",
+            (record.name, record.levelname, record.getMessage(), self._iso_time(record)),
+        )
+        self.server.db.commit()
+
+    @staticmethod
+    def _iso_time(record: logging.LogRecord) -> str:
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat()
+
+
+class LogServer(ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 9020):
+        super().__init__((host, port), LogRecordHandler)
+        self.db = _init_db()
+
+
+if __name__ == "__main__":
+    server = LogServer()
+    print(f"logging_server listening on 127.0.0.1:9020, writing to {LOG_DIR} and {DB_PATH}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass

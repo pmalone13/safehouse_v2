@@ -1,0 +1,229 @@
+"""The message queue every inbound transport (email, MCP's ask() tool)
+feeds into, and the coordinator drains. Same BEGIN IMMEDIATE
+claim-oldest-unclaimed pattern already proven safe across concurrent
+processes in every prior Safehouse-family instance (Ted's queue_db.py,
+Rufus's own copy, bayhouse's analyzeBirdClips.py) -- claim_next() is
+the one function that may run concurrently from multiple processes;
+every other function here assumes a single caller.
+"""
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent.parent / "queue.db"
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel TEXT NOT NULL,
+            source TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unclaimed',
+            reply TEXT,
+            replied_at TEXT,
+            claimed_by TEXT,
+            claimed_at TEXT,
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_retry_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS outage_notice (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_notified_at TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def enqueue(channel: str, source: str, payload: dict) -> int:
+    conn = _connect()
+    cur = conn.execute(
+        "INSERT INTO messages (channel, source, payload, created_at) VALUES (?, ?, ?, ?)",
+        (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    row_id = cur.lastrowid
+    conn.close()
+    return row_id
+
+
+def claim_next(claimed_by: str) -> dict | None:
+    conn = _connect()
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        "SELECT id, channel, source, payload FROM messages "
+        "WHERE status = 'unclaimed' ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        conn.commit()
+        conn.close()
+        return None
+    msg_id = row[0]
+    conn.execute(
+        "UPDATE messages SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ?",
+        (claimed_by, datetime.now(timezone.utc).isoformat(), msg_id),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": msg_id, "channel": row[1], "source": row[2], "payload": json.loads(row[3])}
+
+
+def mark_done(msg_id: int, reply: str) -> None:
+    """reply is required (even if an empty-feeling string like "ok") --
+    a turn that produced literally nothing worth recording should call
+    mark_failed instead. This is a deliberate choice: the legacy Ted
+    coordinator has a known, unfixed bug where a session can exit
+    `done` having silently done nothing visible (no reply, no commit) --
+    requiring a real reply string here closes that off at the one
+    place it can be enforced mechanically."""
+    if not reply:
+        raise ValueError("mark_done requires a non-empty reply -- use mark_failed otherwise")
+    conn = _connect()
+    conn.execute(
+        "UPDATE messages SET status = 'done', reply = ?, completed_at = ? WHERE id = ?",
+        (reply, datetime.now(timezone.utc).isoformat(), msg_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def mark_failed(msg_id: int, reason: str = "") -> None:
+    conn = _connect()
+    conn.execute(
+        "UPDATE messages SET status = 'failed', reply = ?, completed_at = ? WHERE id = ?",
+        (reason, datetime.now(timezone.utc).isoformat(), msg_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get(msg_id: int) -> dict | None:
+    conn = _connect()
+    row = conn.execute(
+        "SELECT id, channel, source, payload, status, reply FROM messages WHERE id = ?",
+        (msg_id,),
+    ).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    return {
+        "id": row[0], "channel": row[1], "source": row[2],
+        "payload": json.loads(row[3]), "status": row[4], "reply": row[5],
+    }
+
+
+def has_pending() -> bool:
+    conn = _connect()
+    row = conn.execute("SELECT 1 FROM messages WHERE status = 'unclaimed' LIMIT 1").fetchone()
+    conn.close()
+    return row is not None
+
+
+def requeue_stale_claimed(older_than_minutes: int = 60) -> int:
+    """Recovers a message stuck in 'claimed' if whatever claimed it died
+    without marking it done/failed."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)).isoformat()
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE messages SET status = 'unclaimed', claimed_by = NULL, claimed_at = NULL "
+        "WHERE status = 'claimed' AND claimed_at < ?",
+        (cutoff,),
+    )
+    conn.commit()
+    n = cur.rowcount
+    conn.close()
+    return n
+
+
+def mark_retry_pending(msg_id: int, error: str, retry_count: int, next_retry_at: str) -> None:
+    """A failed spawn that's still worth retrying -- ported from Ted's
+    coordinator: a flat 'failed, give up' on the first error is what let
+    real multi-day Claude usage-limit outages silently drop messages for
+    hours before this existed."""
+    conn = _connect()
+    conn.execute(
+        "UPDATE messages SET status = 'retry_pending', last_error = ?, "
+        "retry_count = ?, next_retry_at = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?",
+        (error, retry_count, next_retry_at, msg_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def requeue_due_retries() -> int:
+    """Moves any 'retry_pending' message whose next_retry_at has passed
+    back to 'unclaimed' so claim_next() picks it up again."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE messages SET status = 'unclaimed' "
+        "WHERE status = 'retry_pending' AND next_retry_at <= ?",
+        (now,),
+    )
+    conn.commit()
+    n = cur.rowcount
+    conn.close()
+    return n
+
+
+def mark_replied(msg_id: int) -> None:
+    conn = _connect()
+    conn.execute(
+        "UPDATE messages SET replied_at = ? WHERE id = ?",
+        (datetime.now(timezone.utc).isoformat(), msg_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_unreplied_done(channel: str) -> list[dict]:
+    """Messages that finished (done or failed) but haven't had their
+    reply delivered back out over their own transport yet -- used by an
+    async transport like email, which can't just block waiting the way
+    an MCP tool call does."""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT id, channel, source, payload, status, reply FROM messages "
+        "WHERE channel = ? AND status IN ('done', 'failed') AND replied_at IS NULL",
+        (channel,),
+    ).fetchall()
+    conn.close()
+    return [
+        {"id": r[0], "channel": r[1], "source": r[2], "payload": json.loads(r[3]),
+         "status": r[4], "reply": r[5]}
+        for r in rows
+    ]
+
+
+def get_outage_notice() -> dict | None:
+    conn = _connect()
+    row = conn.execute("SELECT last_notified_at FROM outage_notice WHERE id = 1").fetchone()
+    conn.close()
+    return {"last_notified_at": row[0]} if row else None
+
+
+def set_outage_notice(when_iso: str) -> None:
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO outage_notice (id, last_notified_at) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET last_notified_at = excluded.last_notified_at",
+        (when_iso,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_outage_notice() -> None:
+    conn = _connect()
+    conn.execute("DELETE FROM outage_notice WHERE id = 1")
+    conn.commit()
+    conn.close()

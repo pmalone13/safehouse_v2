@@ -1,0 +1,30 @@
+# Deny-by-default -- only source/docs/templates are tracked. Same
+# convention as every prior Safehouse-family repo (bayhouse, safehouse,
+# bayhouseMain): explicit allow-list, not a deny-list of secrets, since
+# a deny-list only ever covers what someone remembered to add.
+*
+!*.py
+!*.md
+!.gitignore
+!requirements.txt
+!*.example.json
+!*/
+
+# venv, caches -- never tracked regardless of the *.py allow-rule above
+venv/
+__pycache__/
+*.pyc
+
+# runtime state -- local to this node, never shared/synced
+*.db
+*.db-wal
+*.db-shm
+logs/
+node_config.json
+peers.json
+
+# credentials -- never tracked under any name
+*_token.json
+*_client_secret.json
+*.key
+fernet_*.txt

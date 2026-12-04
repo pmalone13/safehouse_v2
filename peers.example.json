@@ -1,0 +1,14 @@
+{
+  "bill": {
+    "tailscale_ip": "100.83.129.22",
+    "mcp_port": 8765,
+    "email_address": "psmalone13@gmail.com",
+    "fernet_key_path": "fernet_bill.txt"
+  },
+  "rufus": {
+    "tailscale_ip": "100.66.80.61",
+    "mcp_port": 8765,
+    "email_address": "pmalone13+rufus@gmail.com",
+    "fernet_key_path": "fernet_rufus.txt"
+  }
+}
