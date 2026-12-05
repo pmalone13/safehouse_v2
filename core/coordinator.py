@@ -183,7 +183,23 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     """Raises RuntimeError on any failure. Prompt goes through a real
     temp file, never a CLI arg or subprocess input= pipe -- a large
     prompt piped via input= can lose the race against the CLI's own
-    short stdin-wait window."""
+    short stdin-wait window.
+
+    Real mojibake bug, found and root-caused 2026-12-05 (Ted first
+    flagged it testing bill-v2-test; reproduced directly here):
+    `claude -p --output-format json` always emits genuine UTF-8 on its
+    stdout (confirmed via raw hex inspection -- an em-dash came back as
+    the real 3-byte UTF-8 sequence e2 80 94), but `text=True` with no
+    explicit `encoding=` decodes using `locale.getpreferredencoding()`,
+    which on this Windows machine is cp1252, not UTF-8. cp1252 can
+    decode any byte value without raising, so the mismatch never
+    errors -- it just silently corrupts every non-ASCII character
+    (confirmed: the same em-dash bytes decode as cp1252 into the
+    classic "â€”" mojibake pattern instead of "—"). Explicit
+    `encoding="utf-8"` closes this for good, matching how the stdin
+    temp file above is already explicitly opened as UTF-8 -- this was
+    the one remaining implicit/locale-dependent step in the whole spawn
+    path."""
     argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     try:
@@ -192,7 +208,7 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
         with open(tmp_path, "r", encoding="utf-8") as stdin_fh:
             proc = subprocess.run(
                 argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=str(cwd), text=True, timeout=SPAWN_TIMEOUT_SECONDS,
+                cwd=str(cwd), text=True, encoding="utf-8", timeout=SPAWN_TIMEOUT_SECONDS,
             )
     finally:
         os.unlink(tmp_path)
