@@ -31,6 +31,7 @@ class NodeConfig:
     gmail_account: str | None
     gmail_client_secret_path: Path | None
     gmail_token_path: Path | None
+    paul_email_ingest_query: str
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -56,6 +57,7 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         gmail_token_path=(
             REPO_ROOT / raw["gmail_token_path"]
         ) if raw.get("gmail_token_path") else None,
+        paul_email_ingest_query=raw.get("paul_email_ingest_query", "in:inbox"),
     )
 
 

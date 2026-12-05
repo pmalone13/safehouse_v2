@@ -39,13 +39,26 @@ _seen_ids: set[str] = set()
 _seeded = False
 
 
-def ingest(service) -> int:
+def ingest(service, query: str = "in:inbox") -> int:
     """Returns the number of messages enqueued. First call seeds the
     baseline only (same convention as every other detector in this
     lineage) -- nothing already sitting in the inbox when this process
-    started gets enqueued."""
+    started gets enqueued.
+
+    `query` defaults to the whole inbox, correct for a genuinely
+    dedicated single-purpose account (legacy Ted's own
+    tedassistent@gmail.com). On a SHARED account already in active use
+    by something else (e.g. running a test node against bayhouse's own
+    psmalone13@gmail.com, which email_topic_monitor.py/
+    ted_protocol_monitor.py/conversation_coordinator.py already poll
+    for real production work), this MUST be narrowed -- e.g.
+    `"in:inbox to:psmalone13+billv2test@gmail.com"` -- or this node
+    will race with whatever else is already reading that inbox.
+    `node_config.json`'s `paul_email_ingest_query` is read by `main()`
+    below precisely so this is a config decision, not a code change,
+    per node."""
     global _seeded
-    messages = google_client.list_new_messages(service, query="in:inbox", max_results=25)
+    messages = google_client.list_new_messages(service, query=query, max_results=25)
     new_ids = [m["id"] for m in messages if m["id"] not in _seen_ids]
 
     if not _seeded:
@@ -107,8 +120,8 @@ def deliver_pending_replies(service) -> int:
     return delivered
 
 
-def poll_once(service) -> tuple[int, int]:
-    return ingest(service), deliver_pending_replies(service)
+def poll_once(service, query: str = "in:inbox") -> tuple[int, int]:
+    return ingest(service, query=query), deliver_pending_replies(service)
 
 
 def main() -> None:
@@ -118,10 +131,11 @@ def main() -> None:
         log.warning("no gmail_client_secret_path/gmail_token_path configured -- Paul-facing email ingest disabled")
         return
     service = google_client.get_client(config.gmail_client_secret_path, config.gmail_token_path)
-    log.info("paul_email_transport starting for node '%s' (poll=%ss)", config.node_name, POLL_INTERVAL_SECONDS)
+    log.info("paul_email_transport starting for node '%s' (poll=%ss, query=%r)",
+              config.node_name, POLL_INTERVAL_SECONDS, config.paul_email_ingest_query)
     while True:
         try:
-            n_in, n_out = poll_once(service)
+            n_in, n_out = poll_once(service, query=config.paul_email_ingest_query)
             if n_in or n_out:
                 log.info("ingested %s, delivered %s", n_in, n_out)
         except Exception as exc:
