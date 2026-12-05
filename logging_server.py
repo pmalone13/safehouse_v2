@@ -77,8 +77,20 @@ class LogServer(ThreadingTCPServer):
 
 
 if __name__ == "__main__":
-    server = LogServer()
-    print(f"logging_server listening on 127.0.0.1:9020, writing to {LOG_DIR} and {DB_PATH}")
+    # Reads this node's own configured host/port rather than hardcoding
+    # 9020 -- two nodes on one machine (e.g. a local test runtime next
+    # to bayhouse's own) would otherwise collide on the same port, one
+    # server failing to bind while the other silently absorbs both
+    # nodes' log streams. Falls back to the old default only if no
+    # config exists yet at all.
+    try:
+        from core.config import load_config
+        _config = load_config()
+        _host, _port = _config.log_server_host, _config.log_server_port
+    except FileNotFoundError:
+        _host, _port = "127.0.0.1", 9020
+    server = LogServer(_host, _port)
+    print(f"logging_server listening on {_host}:{_port}, writing to {LOG_DIR} and {DB_PATH}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
