@@ -10,6 +10,8 @@ Run from the repo root:
     venv/bin/python scripts/run_node.py   (Linux)
     venv\\Scripts\\python.exe scripts\\run_node.py   (Windows)
 """
+import json
+import os
 import subprocess
 import sys
 import time
@@ -17,6 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYTHON = sys.executable
+PIDFILE = REPO_ROOT / "run_node.pids.json"
 
 
 def _spawn(label: str, *args: str) -> subprocess.Popen:
@@ -25,6 +28,7 @@ def _spawn(label: str, *args: str) -> subprocess.Popen:
 
 
 def main() -> None:
+    labels = ("logging_server", "coordinator", "mcp_server", "email_poll_loop", "paul_email_transport")
     procs = []
     procs.append(_spawn("logging_server", "logging_server.py"))
     time.sleep(2)  # give the log server a moment before anything tries to log to it
@@ -33,11 +37,19 @@ def main() -> None:
     procs.append(_spawn("email_poll_loop", "-m", "scripts.email_poll_loop"))
     procs.append(_spawn("paul_email_transport", "-m", "transports.paul_email_transport"))
 
-    print(f"{len(procs)} process(es) started. Ctrl+C to stop all.")
+    # Written so scripts/stop_node.py (a SEPARATE process invocation) can
+    # find and terminate these -- run_node.py's own in-process
+    # KeyboardInterrupt handling below only helps for an interactive,
+    # foreground Ctrl+C; a redeploy run from a different process needs
+    # this file instead.
+    pids = {"run_node": os.getpid()}
+    pids.update({label: p.pid for label, p in zip(labels, procs)})
+    PIDFILE.write_text(json.dumps(pids, indent=2), encoding="utf-8")
+
+    print(f"{len(procs)} process(es) started (pidfile: {PIDFILE}). Ctrl+C to stop all.")
     try:
         while True:
             time.sleep(5)
-            labels = ("logging_server", "coordinator", "mcp_server", "email_poll_loop", "paul_email_transport")
             for label, p in zip(labels, procs):
                 if p.poll() is not None:
                     print(f"WARNING: {label} exited with code {p.returncode}")
@@ -45,6 +57,7 @@ def main() -> None:
         print("stopping...")
         for p in procs:
             p.terminate()
+        PIDFILE.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
