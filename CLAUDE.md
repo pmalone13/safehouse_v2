@@ -161,6 +161,62 @@ double-answer the same tagged message. Worth a real end-to-end sanity
 check once both sides are live: send one `TESTXX` message and confirm
 exactly one system answers it, not zero and not two.
 
+**Real bug found and fixed the same day, testing the above against a
+live message**: `ingest()`'s `TEST<TAG>` body-prefix check ran against
+a `"Subject: ...\n\n<body>"`-prefixed string, but `detect_prefix()` is
+start-anchored -- prepending the subject line silently defeated every
+prefix match. Only the plus-address convention ever actually worked.
+Fixed to check `detail["body_text"]` directly, then reconstruct the
+subject-prefixed `text` field afterward from whatever remains once a
+match strips the tag off.
+
+## LOCAL HANDOFF FOR SAME-MACHINE STUB GENERATIONS (added 2026-12-05)
+
+Paul's own question, standing up the first real test node
+("bill-v2-test," production bayhouse's throwaway test double, same
+physical machine as production): "production Bill is also running on
+this machine, how are you going to detect what to give to your stub?
+Same problem for Ted." Narrowing each stub's own `paul_email_ingest_query`
+(the original fix, see PAUL-FACING INGEST above) only reduces collision
+odds -- it doesn't eliminate the root cause, which is MULTIPLE
+INDEPENDENT POLLERS reading the same Gmail account. That's the exact
+shape of bug already hit once testing Ted against Ted v2.
+
+**The actual fix**: production stays the SOLE Gmail poller on a given
+machine for a given account, full stop. A new config value,
+`node_config.json`'s `paul_email_ingest_mode` (`"poll"` default,
+`"disabled"` opt-in), lets a stub/test generation skip its own
+`ingest()` polling entirely -- `deliver_pending_replies()` is
+unaffected either way, since sending a reply never polls anything,
+there's nothing to race. Production's own existing poller (bayhouse's
+`email_topic_monitor.py`, for this first instance) detects mail
+addressed to a registered stub's own Gmail plus-tag (e.g.
+`psmalone13+billv2test@gmail.com`, a DIFFERENT thing from the
+TEST<TAG> convention above -- this tag identifies WHICH NODE should
+receive the mail, not whether it's a controlled test) and hands it off
+as a plain local `sqlite3` INSERT directly into that generation's own
+`queue.db`, matching this repo's own schema exactly -- no network
+round-trip, no cross-repo import, just a same-machine file write.
+
+The production-side half of this (`stub_handoff.py`, a registry file
+mapping plus-tag -> target `queue.db` absolute path) lives in
+**bayhouse**, not here, since it has to run inside whatever process is
+already the real poller for that account -- there is one such module
+per production node that ends up hosting a stub generation, written in
+that node's own idiom (bayhouse's is plain Python hooked into
+`email_topic_monitor.py`; Ted's own version, if/when Ted stands up a
+"Ted v2" stub the same way, would hook into its `email_monitor.py`
+instead). **This repo's role is just the receiving half**: an empty
+queue.db is a perfectly valid target for a handoff INSERT regardless
+of what's doing the inserting.
+
+Verified by direct execution: a synthetic handoff-matching message
+correctly landed in the stub's real `queue.db` with the right tag
+extracted (using the same fixed prefix-detection logic above), a
+non-matching message correctly fell through untouched, and the live
+redeployed stub logged `ingest_mode='disabled'` / `ingested 0` while
+still successfully delivering a pending reply.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus
