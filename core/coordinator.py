@@ -162,9 +162,16 @@ def notify_terminal_failure(message_id: int, error: str, retry_count: int) -> No
 
 def build_prompt(msg: dict, node_name: str) -> str:
     payload = msg["payload"]
+    tag_note = (
+        f"\nThis is a CONTROLLED TEST message (tag '{msg['tag']}', per Paul's "
+        "TEST-tag convention) -- treat it like any other message, your reply "
+        "will be visibly marked as a test reply automatically, you don't need "
+        "to do that yourself.\n"
+        if msg.get("tag") else ""
+    )
     return (
         f"A new message has arrived on channel '{msg['channel']}' from "
-        f"'{msg['source']}' (queue id {msg['id']}) for node '{node_name}'.\n\n"
+        f"'{msg['source']}' (queue id {msg['id']}) for node '{node_name}'.{tag_note}\n\n"
         f"Message:\n{payload.get('text', '')}\n\n"
         f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
         "Read the root CLAUDE.md in this directory first to orient "
@@ -210,14 +217,16 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
 
 def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
     prior_retries = msg.get("retry_count", 0) or 0
-    log.info("processing message id=%s channel=%s source=%s prior_retries=%s",
-              msg["id"], msg["channel"], msg["source"], prior_retries)
+    tag = msg.get("tag")
+    tag_prefix = f"[tag={tag}] " if tag else ""
+    log.info("%sprocessing message id=%s channel=%s source=%s prior_retries=%s",
+              tag_prefix, msg["id"], msg["channel"], msg["source"], prior_retries)
     try:
         result = spawn_claude(build_prompt(msg, node_name), cwd=projects_dir)
     except (subprocess.TimeoutExpired, RuntimeError) as e:
         error = str(e)
         retry_count = prior_retries + 1
-        log.warning("message id=%s failed (attempt %s): %s", msg["id"], retry_count, error)
+        log.warning("%smessage id=%s failed (attempt %s): %s", tag_prefix, msg["id"], retry_count, error)
         next_retry_at = compute_retry(error, prior_retries)
         if next_retry_at is None:
             queue_db.mark_failed(msg["id"], error)
@@ -228,8 +237,15 @@ def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
         return
 
     reply = result.result_text or "(turn completed with no reply text)"
+    # The visible [TEST:tag] prefix is applied HERE, once, so every
+    # transport that eventually delivers this reply (email, MCP's
+    # ask()) sees the same already-tagged text -- per Ted's own
+    # recommendation that a test reply must never be mistakable for a
+    # real one in Paul's actual history.
+    if tag:
+        reply = f"[TEST:{tag}] {reply}"
     queue_db.mark_done(msg["id"], reply)
-    log.info("message id=%s done, session=%s", msg["id"], result.session_id)
+    log.info("%smessage id=%s done, session=%s", tag_prefix, msg["id"], result.session_id)
     queue_db.clear_outage_notice()
 
 

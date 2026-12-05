@@ -31,7 +31,8 @@ def _connect() -> sqlite3.Connection:
             completed_at TEXT,
             retry_count INTEGER NOT NULL DEFAULT 0,
             last_error TEXT,
-            next_retry_at TEXT
+            next_retry_at TEXT,
+            tag TEXT
         )
     """)
     conn.execute("""
@@ -44,11 +45,16 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def enqueue(channel: str, source: str, payload: dict) -> int:
+def enqueue(channel: str, source: str, payload: dict, tag: str | None = None) -> int:
+    """tag, if given, marks this a controlled-test message (Paul's
+    TEST<TAG>/+TEST<TAG>@ convention, see core/test_tag.py) -- kept as
+    a real column rather than buried in payload JSON specifically so
+    it's SQL-filterable when reviewing a test run afterward, per Ted's
+    own recommendation when this convention was agreed cross-system."""
     conn = _connect()
     cur = conn.execute(
-        "INSERT INTO messages (channel, source, payload, created_at) VALUES (?, ?, ?, ?)",
-        (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+        "INSERT INTO messages (channel, source, payload, created_at, tag) VALUES (?, ?, ?, ?, ?)",
+        (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat(), tag),
     )
     conn.commit()
     row_id = cur.lastrowid
@@ -60,7 +66,7 @@ def claim_next(claimed_by: str) -> dict | None:
     conn = _connect()
     conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
-        "SELECT id, channel, source, payload FROM messages "
+        "SELECT id, channel, source, payload, tag FROM messages "
         "WHERE status = 'unclaimed' ORDER BY id ASC LIMIT 1"
     ).fetchone()
     if row is None:
@@ -74,7 +80,7 @@ def claim_next(claimed_by: str) -> dict | None:
     )
     conn.commit()
     conn.close()
-    return {"id": msg_id, "channel": row[1], "source": row[2], "payload": json.loads(row[3])}
+    return {"id": msg_id, "channel": row[1], "source": row[2], "payload": json.loads(row[3]), "tag": row[4]}
 
 
 def mark_done(msg_id: int, reply: str) -> None:
@@ -109,7 +115,7 @@ def mark_failed(msg_id: int, reason: str = "") -> None:
 def get(msg_id: int) -> dict | None:
     conn = _connect()
     row = conn.execute(
-        "SELECT id, channel, source, payload, status, reply FROM messages WHERE id = ?",
+        "SELECT id, channel, source, payload, status, reply, tag FROM messages WHERE id = ?",
         (msg_id,),
     ).fetchone()
     conn.close()
@@ -117,7 +123,7 @@ def get(msg_id: int) -> dict | None:
         return None
     return {
         "id": row[0], "channel": row[1], "source": row[2],
-        "payload": json.loads(row[3]), "status": row[4], "reply": row[5],
+        "payload": json.loads(row[3]), "status": row[4], "reply": row[5], "tag": row[6],
     }
 
 
@@ -192,14 +198,14 @@ def get_unreplied_done(channel: str) -> list[dict]:
     an MCP tool call does."""
     conn = _connect()
     rows = conn.execute(
-        "SELECT id, channel, source, payload, status, reply FROM messages "
+        "SELECT id, channel, source, payload, status, reply, tag FROM messages "
         "WHERE channel = ? AND status IN ('done', 'failed') AND replied_at IS NULL",
         (channel,),
     ).fetchall()
     conn.close()
     return [
         {"id": r[0], "channel": r[1], "source": r[2], "payload": json.loads(r[3]),
-         "status": r[4], "reply": r[5]}
+         "status": r[4], "reply": r[5], "tag": r[6]}
         for r in rows
     ]
 

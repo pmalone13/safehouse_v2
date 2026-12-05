@@ -57,10 +57,13 @@ two were laid out when that node was set up.
   bypassPermissions` turn per queued message, cwd'd into that node's
   Projects dir), `outbound.py` (send() -- try MCP, fall back to email).
 - `transports/` -- `crypto.py` (Fernet, email-transport only),
-  `google_client.py` (Gmail OAuth), `email_transport.py` (ingest +
-  deliver_pending_replies), `mcp_server.py` (the primary transport,
-  bound to this node's Tailscale IP), `mcp_client.py` (outbound MCP
-  calls to a peer).
+  `google_client.py` (Gmail OAuth, incl. `send_reply()` for a plain
+  threaded reply), `email_transport.py` (NODE-TO-NODE peer traffic
+  only -- Fernet-encrypted, registered peers), `paul_email_transport.py`
+  (the PAUL-FACING channel -- this node's own dedicated inbox, any
+  sender, plain unencrypted threaded replies; see PAUL-FACING INGEST
+  below), `mcp_server.py` (the primary transport, bound to this node's
+  Tailscale IP), `mcp_client.py` (outbound MCP calls to a peer).
 - `logging_server.py` -- the one process that writes every other
   process's socket-shipped log records to disk/db. Start this first.
 - `scripts/run_node.py` -- starts everything for one node. `scripts/
@@ -107,6 +110,57 @@ two were laid out when that node was set up.
   version is actually installed if this ever breaks on a different
   node's setup.
 
+## PAUL-FACING INGEST (added 2026-12-04, same day as the first build)
+
+A real gap, caught by Ted's own review of the first commit (relayed
+through the Ted Protocol) rather than found internally: the first
+build only ever handled NODE-TO-NODE peer traffic
+(`transports/email_transport.py`, `mcp_server.py`'s tools) -- nothing
+made a node reachable BY PAUL at all, which is the actual job legacy
+Ted's `email_monitor.py`/`twilio_webhook.py` do day to day.
+
+`transports/paul_email_transport.py` closes the email half of that gap
+(Twilio/SMS stays deferred, per the original "Base + Tailscale +
+Google API first" scope). Same accepted tradeoff as legacy Ted's own
+`email_monitor.py`: this node's dedicated inbox, read directly, ANY
+sender, no wake-word/topic/permission gating -- the inbox itself is
+the trust boundary, not per-message filtering. Two jobs: `ingest()`
+(new mail -> queue, baseline-seeded on first poll like every other
+detector in this lineage) and `deliver_pending_replies()` (completed
+queue rows -> a real, plain, THREADED reply via the new
+`google_client.send_reply()` -- NOT Fernet-encrypted, since this is
+Paul's own readable inbox, not an encrypted peer channel).
+
+## CONTROLLED-TEST TAGGING (added 2026-12-04, Paul's change request via Ted)
+
+Paul wants to test against the REAL production inbox/number, not a
+separate test account, with a way to find and review test traffic
+afterward. Two independent conventions, agreed cross-system with Ted
+so a tag means the same thing on both sides (`core/test_tag.py`):
+1. Body-prefix: `TEST<TAG>` immediately at the start of the message,
+   no separator needed (`"TESTABC are you up?"` -> tag `ABC`).
+2. Gmail plus-addressing: `<account>+TEST<TAG>@<domain>` -- detectable
+   from the `Delivered-To` header alone, without opening the body (see
+   `google_client.get_message_detail()`'s new `delivered_to` field).
+
+A tag is stored as a REAL `queue_db` column (not buried in payload
+JSON) specifically so a test run is SQL-filterable afterward -- Ted's
+own recommendation when this was agreed. Every `core/coordinator.py`
+log line for a tagged message's lifecycle is prefixed `[tag=X]`, and
+the reply itself gets a visible `[TEST:X] ` prefix -- applied ONCE, in
+`coordinator.process_one()` before `mark_done()`, so every transport
+that eventually delivers it (email, MCP's `ask()`) sees the same
+already-tagged text rather than each transport needing to remember to
+prefix it itself.
+
+**A tagged message is NOT diverted here** -- this side is supposed to
+answer it. Legacy Ted diverts on ITS end instead (its own new
+`test_tag.py`, wired into `twilio_webhook.py`/`email_monitor.py`),
+specifically so the two systems polling the same inbox don't
+double-answer the same tagged message. Worth a real end-to-end sanity
+check once both sides are live: send one `TESTXX` message and confirm
+exactly one system answers it, not zero and not two.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus
@@ -120,6 +174,18 @@ execution, not just read-through:
   "not yet device-tested" is a normal, expected state to write down,
   not something to paper over]
 
+Also built same day, in response to Ted's review (see PAUL-FACING
+INGEST / CONTROLLED-TEST TAGGING above): `transports/
+paul_email_transport.py`, `core/test_tag.py`, the `queue_db.messages.tag`
+column threaded through `enqueue()`/`claim_next()`/`get()`/
+`get_unreplied_done()`, and `coordinator.py`'s tag-aware logging +
+reply-prefixing. Verified by direct execution: `test_tag.py`'s two
+detection conventions (prefix and plus-address, including the
+no-match and lowercase-doesn't-count cases), and the full tag
+round-trip through `queue_db` (enqueue with tag -> claim_next returns
+it -> mark_done -> get_unreplied_done -> mark_replied), plus a
+full-repo import sanity check with the new modules included.
+
 **NOT yet verified**: the full coordinator -> real `claude -p` spawn
 path (needs a real spawn, not simulated, to confirm `build_prompt`/
 `spawn_claude`/`mark_done` actually work end to end); the Gmail OAuth
@@ -128,7 +194,10 @@ per Gmail account); a real cross-machine MCP call over an actual
 Tailscale link (this session only had one machine to test against,
 via loopback -- the exact same code path, but not proof Tailscale
 routing/firewalling cooperates); `core/outbound.py`'s MCP-then-email
-fallback (needs two real nodes, one made deliberately unreachable).
+fallback (needs two real nodes, one made deliberately unreachable);
+`paul_email_transport.py` against a real inbox (needs real OAuth
+credentials); the actual cross-system TEST-tag sanity check (one
+`TESTXX` message, confirm exactly one of the two systems answers it).
 
 **Deferred, not forgotten** (explicitly out of scope for this build
 pass -- "Base + Tailscale + Google API first"): Twilio notifications

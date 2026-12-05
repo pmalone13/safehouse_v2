@@ -64,6 +64,16 @@ def get_message_detail(service, message_id: str) -> dict:
         "date": headers.get("date", ""),
         "body_text": body_text,
         "attachments": attachments,
+        # delivered_to: the actual address mail was sent TO, including
+        # any +tag -- Gmail preserves this even though plus-addressing
+        # all lands in the same inbox, which is exactly what lets a
+        # test tag be detected from the header alone (core/test_tag.py)
+        # without opening the body. message_id_header is the RFC
+        # Message-ID, needed alongside thread_id for a reply to thread
+        # correctly (Gmail requires both together, confirmed against
+        # this exact pattern in bayhouse's own gmail_api/client.py).
+        "delivered_to": headers.get("delivered-to", headers.get("to", "")),
+        "message_id_header": headers.get("message-id", ""),
     }
 
 
@@ -85,4 +95,25 @@ def send_message_with_attachment(service, to: str, subject: str, body_text: str,
     msg.attach(part)
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
     sent = service.users().messages().send(userId="me", body={"raw": raw}).execute()
+    return sent["id"]
+
+
+def send_reply(service, to: str, thread_id: str, in_reply_to_header: str,
+               subject: str, body_text: str) -> str:
+    """A plain, unencrypted threaded reply -- used for the Paul-facing
+    channel, unlike send_message_with_attachment's encrypted-blob peer
+    traffic. Both the RFC In-Reply-To/References headers AND the
+    Gmail API's own threadId must be set together, or Gmail won't
+    thread it as a real reply (same requirement already proven in
+    bayhouse's own gmail_api/client.py)."""
+    msg = MIMEText(body_text)
+    msg["to"] = to
+    msg["subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
+    if in_reply_to_header:
+        msg["In-Reply-To"] = in_reply_to_header
+        msg["References"] = in_reply_to_header
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+    sent = service.users().messages().send(
+        userId="me", body={"raw": raw, "threadId": thread_id}
+    ).execute()
     return sent["id"]

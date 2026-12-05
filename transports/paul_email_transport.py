@@ -1,0 +1,133 @@
+"""Paul-facing email ingest -- the real gap Ted's review caught: this
+node's own dedicated inbox, read directly, any sender, same accepted
+"this inbox exists for one purpose" tradeoff legacy Ted's own
+email_monitor.py has always used (no wake-word/topic gating, no
+per-sender permission tiers). This is the channel that actually makes
+a node reachable by Paul at all -- transports/email_transport.py only
+ever handled node-to-node peer traffic, which is a different thing.
+
+TEST-tag aware (2026-12-04, Paul's change request relayed via Ted): a
+message matching core.test_tag's two conventions is tagged -- stored
+as a real queue_db column, logged with the tag on every line, and
+(per Ted's own recommendation) the eventual reply gets a visible
+"[TEST:<tag>] " prefix so it can never be mistaken for a real reply in
+Paul's actual history. A tagged message is NOT diverted here -- this
+is the side that's supposed to answer it; legacy Ted diverts on its
+end instead, specifically so the two systems don't double-answer the
+same tagged message.
+
+Two jobs, same shape as the peer email transport: ingest (new mail ->
+queue) and deliver_pending_replies (completed queue rows -> a real,
+plain, threaded reply -- NOT Fernet-encrypted, since this is Paul's
+own readable inbox, not an encrypted peer channel).
+"""
+import os
+import time
+
+from core import queue_db
+from core.logging_setup import get_logger
+from core.test_tag import detect
+from transports import google_client
+
+log = get_logger("transports.paul_email_transport")
+
+POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_PAUL_EMAIL_POLL_INTERVAL_SECONDS", "20"))
+MAX_SEEN_IDS = 2000
+CHANNEL = "paul_email"
+
+_seen_ids: set[str] = set()
+_seeded = False
+
+
+def ingest(service) -> int:
+    """Returns the number of messages enqueued. First call seeds the
+    baseline only (same convention as every other detector in this
+    lineage) -- nothing already sitting in the inbox when this process
+    started gets enqueued."""
+    global _seeded
+    messages = google_client.list_new_messages(service, query="in:inbox", max_results=25)
+    new_ids = [m["id"] for m in messages if m["id"] not in _seen_ids]
+
+    if not _seeded:
+        _seen_ids.update(m["id"] for m in messages)
+        _seeded = True
+        log.info("seeded baseline with %s existing message(s)", len(messages))
+        return 0
+
+    enqueued = 0
+    for message_id in reversed(new_ids):  # oldest-of-the-new first
+        detail = google_client.get_message_detail(service, message_id)
+        body = f"Subject: {detail['subject']}\n\n{detail['body_text']}"
+
+        tagged = detect(body, detail.get("delivered_to"))
+        tag, text = tagged if tagged else (None, body)
+
+        payload = {
+            "text": text,
+            "files": [],
+            "subject": detail["subject"],
+            "thread_id": detail["thread_id"],
+            "in_reply_to_header": detail["message_id_header"],
+        }
+        queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag)
+        _seen_ids.add(message_id)
+        if tag:
+            log.info("enqueued TEST-tagged [%s] email from=%r message_id=%s", tag, detail["sender"], message_id)
+        else:
+            log.info("enqueued email from=%r subject=%r message_id=%s",
+                      detail["sender"], detail["subject"], message_id)
+        enqueued += 1
+
+    if len(_seen_ids) > MAX_SEEN_IDS:
+        _seen_ids.clear()
+        _seen_ids.update(new_ids[-100:])
+    return enqueued
+
+
+def deliver_pending_replies(service) -> int:
+    delivered = 0
+    for row in queue_db.get_unreplied_done(CHANNEL):
+        payload = row["payload"]
+        # The [TEST:tag] prefix is already applied by core.coordinator
+        # before mark_done -- not re-applied here, so every transport
+        # (this one, MCP's ask()) sees the same already-tagged reply
+        # consistently rather than each one remembering to prefix it.
+        reply_text = row["reply"] or "(no reply text)"
+        google_client.send_reply(
+            service, to=row["source"], thread_id=payload.get("thread_id", ""),
+            in_reply_to_header=payload.get("in_reply_to_header", ""),
+            subject=payload.get("subject", ""), body_text=reply_text,
+        )
+        queue_db.mark_replied(row["id"])
+        if row["tag"]:
+            log.info("delivered TEST-tagged [%s] reply for message id=%s", row["tag"], row["id"])
+        else:
+            log.info("delivered reply for message id=%s", row["id"])
+        delivered += 1
+    return delivered
+
+
+def poll_once(service) -> tuple[int, int]:
+    return ingest(service), deliver_pending_replies(service)
+
+
+def main() -> None:
+    from core.config import load_config
+    config = load_config()
+    if not config.gmail_client_secret_path or not config.gmail_token_path:
+        log.warning("no gmail_client_secret_path/gmail_token_path configured -- Paul-facing email ingest disabled")
+        return
+    service = google_client.get_client(config.gmail_client_secret_path, config.gmail_token_path)
+    log.info("paul_email_transport starting for node '%s' (poll=%ss)", config.node_name, POLL_INTERVAL_SECONDS)
+    while True:
+        try:
+            n_in, n_out = poll_once(service)
+            if n_in or n_out:
+                log.info("ingested %s, delivered %s", n_in, n_out)
+        except Exception as exc:
+            log.error("poll cycle failed: %s", exc)
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
