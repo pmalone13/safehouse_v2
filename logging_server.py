@@ -22,7 +22,7 @@ DB_PATH = REPO_ROOT / "logs.db"
 _FORMATTER = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
 
-def _init_db() -> sqlite3.Connection:
+def _init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS log_entries (
@@ -34,7 +34,25 @@ def _init_db() -> sqlite3.Connection:
         )
     """)
     conn.commit()
-    return conn
+    conn.close()
+
+
+def _write_db(record: logging.LogRecord, iso_time: str) -> None:
+    """A FRESH connection per write, not one shared across threads --
+    real bug, found live: ThreadingTCPServer hands each connection its
+    own thread, but sqlite3 connections default to check_same_thread=True,
+    so a single connection created once on the main thread fails for
+    every request thread except (by definition) the main thread itself.
+    Confirmed via a real traceback the first time two clients connected
+    concurrently. Matches bayhouse's own logging_server.py, which
+    already does this correctly."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute(
+        "INSERT INTO log_entries (logger_name, level, text, created_at) VALUES (?, ?, ?, ?)",
+        (record.name, record.levelname, record.getMessage(), iso_time),
+    )
+    conn.commit()
+    conn.close()
 
 
 class LogRecordHandler(StreamRequestHandler):
@@ -55,11 +73,7 @@ class LogRecordHandler(StreamRequestHandler):
         log_path = LOG_DIR / f"{record.name}.log"
         with log_path.open("a", encoding="utf-8") as f:
             f.write(line)
-        self.server.db.execute(
-            "INSERT INTO log_entries (logger_name, level, text, created_at) VALUES (?, ?, ?, ?)",
-            (record.name, record.levelname, record.getMessage(), self._iso_time(record)),
-        )
-        self.server.db.commit()
+        _write_db(record, self._iso_time(record))
 
     @staticmethod
     def _iso_time(record: logging.LogRecord) -> str:
@@ -73,7 +87,7 @@ class LogServer(ThreadingTCPServer):
 
     def __init__(self, host: str = "127.0.0.1", port: int = 9020):
         super().__init__((host, port), LogRecordHandler)
-        self.db = _init_db()
+        _init_db()
 
 
 if __name__ == "__main__":
