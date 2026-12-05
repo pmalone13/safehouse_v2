@@ -70,10 +70,19 @@ def ingest(service, query: str = "in:inbox") -> int:
     enqueued = 0
     for message_id in reversed(new_ids):  # oldest-of-the-new first
         detail = google_client.get_message_detail(service, message_id)
-        body = f"Subject: {detail['subject']}\n\n{detail['body_text']}"
 
-        tagged = detect(body, detail.get("delivered_to"))
-        tag, text = tagged if tagged else (None, body)
+        # Real bug, found 2026-12-05 testing against a live message: the
+        # TEST<TAG> body-prefix check must run against the RAW body text,
+        # not a "Subject: ...\n\n<body>"-prefixed string -- detect_prefix()
+        # is start-anchored, so prepending the subject line (as the
+        # enqueued payload's own text needs, for context) silently
+        # defeated every prefix match. Confirmed live: a real TESTXX-
+        # prefixed message landed with tag=None before this fix. The
+        # plus-address convention was unaffected either way (it reads
+        # delivered_to, not body text).
+        tagged = detect(detail["body_text"], detail.get("delivered_to"))
+        tag, remaining_body = tagged if tagged else (None, detail["body_text"])
+        text = f"Subject: {detail['subject']}\n\n{remaining_body}" if detail["subject"] else remaining_body
 
         payload = {
             "text": text,
@@ -131,11 +140,22 @@ def main() -> None:
         log.warning("no gmail_client_secret_path/gmail_token_path configured -- Paul-facing email ingest disabled")
         return
     service = google_client.get_client(config.gmail_client_secret_path, config.gmail_token_path)
-    log.info("paul_email_transport starting for node '%s' (poll=%ss, query=%r)",
-              config.node_name, POLL_INTERVAL_SECONDS, config.paul_email_ingest_query)
+    ingest_disabled = config.paul_email_ingest_mode == "disabled"
+    log.info("paul_email_transport starting for node '%s' (poll=%ss, query=%r, ingest_mode=%r)",
+              config.node_name, POLL_INTERVAL_SECONDS, config.paul_email_ingest_query,
+              config.paul_email_ingest_mode)
     while True:
         try:
-            n_in, n_out = poll_once(service, query=config.paul_email_ingest_query)
+            if ingest_disabled:
+                # A sibling production process on this same machine is
+                # the sole Gmail poller for this shared account and
+                # hands matching mail directly into THIS node's own
+                # queue.db -- calling ingest() here too would poll the
+                # same inbox a second time and race against it.
+                n_in = 0
+                n_out = deliver_pending_replies(service)
+            else:
+                n_in, n_out = poll_once(service, query=config.paul_email_ingest_query)
             if n_in or n_out:
                 log.info("ingested %s, delivered %s", n_in, n_out)
         except Exception as exc:

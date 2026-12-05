@@ -32,6 +32,7 @@ class NodeConfig:
     gmail_client_secret_path: Path | None
     gmail_token_path: Path | None
     paul_email_ingest_query: str
+    paul_email_ingest_mode: str
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -58,6 +59,17 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
             REPO_ROOT / raw["gmail_token_path"]
         ) if raw.get("gmail_token_path") else None,
         paul_email_ingest_query=raw.get("paul_email_ingest_query", "in:inbox"),
+        # "poll" (default) = this node polls Gmail for inbound itself,
+        # correct for a genuinely dedicated account. "disabled" = a
+        # sibling production process on the SAME machine is the sole
+        # poller of a SHARED account and hands matching mail off via a
+        # direct local queue_db write instead (see bayhouse's
+        # stub_handoff.py for the production-side half of this) -- this
+        # node's own ingest() loop must not also poll, or the two would
+        # race/double-process the same inbox. deliver_pending_replies()
+        # is unaffected either way -- it never polls, just sends, so
+        # there's nothing to race.
+        paul_email_ingest_mode=raw.get("paul_email_ingest_mode", "poll"),
     )
 
 
