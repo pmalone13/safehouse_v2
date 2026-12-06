@@ -32,7 +32,14 @@ from core.logging_setup import get_logger
 log = get_logger("core.aag_evaluator")
 
 CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
-EVALUATION_TIMEOUT_SECONDS = 120
+# Was a hardcoded 120 -- raised after Ted's own measurement on ted-v2
+# (real claude -p round trips of 90-115s for a trivial, tool-free
+# evaluation prompt, with 32-52s of that being pure CLI/account
+# startup overhead, nothing AAG-specific) left almost no margin.
+# Env-var override added for the same reason core/coordinator.py's
+# own SPAWN_TIMEOUT_SECONDS is configurable -- real latency varies by
+# machine/account and shouldn't require a code change to adjust.
+EVALUATION_TIMEOUT_SECONDS = float(os.environ.get("SAFEHOUSE_AAG_EVALUATION_TIMEOUT_SECONDS", "240"))
 
 # Real, intermittent artifact found 2026-12-06 testing the pilot: one
 # evaluation's stored message field came back with literal trailing
@@ -50,6 +57,33 @@ _TRAILING_TAG_ARTIFACT_RE = re.compile(r"(</\w+>\s*)+$")
 
 def _strip_artifact(text: str) -> str:
     return _TRAILING_TAG_ARTIFACT_RE.sub("", text).rstrip()
+
+
+# Real bug found by Ted testing ted-v2, 2026-12-06: a DIFFERENT, more
+# severe sibling of the artifact above, not caught by _strip_artifact()
+# at all. On 2 of several evaluation spawns, claude -p's stdout held
+# the complete, valid JSON result object followed by a trailing,
+# unrelated line appended AFTER the JSON closes (observed:
+# "Client.listTools() called but server does not advertise tools
+# capability - returning empty list" -- looks like an MCP connector
+# logging a diagnostic to stdout instead of stderr). This corrupts the
+# raw stream BEFORE parsing ever starts, so a plain json.loads() fails
+# outright with "Extra data" -- _strip_artifact() only ever cleans
+# fields inside an already-successfully-parsed object, so it never
+# gets a chance to run. Fixed by extracting just the first complete
+# JSON object via raw_decode() and ignoring anything trailing, rather
+# than assuming the whole string is exactly one JSON document.
+def _parse_json_object(text: str, context: str) -> dict:
+    decoder = json.JSONDecoder()
+    try:
+        obj, end_index = decoder.raw_decode(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"{context}: could not find a valid JSON object in: {text!r}") from e
+    trailing = text[end_index:].strip()
+    if trailing:
+        log.warning("%s: ignored %d byte(s) of trailing content after the JSON object: %r",
+                    context, len(trailing), trailing[:200])
+    return obj
 
 EVALUATE_JSON_SCHEMA = json.dumps({
     "type": "object",
@@ -109,20 +143,32 @@ def evaluate(name: str, description: str, code: str) -> dict:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
         with open(tmp_path, "r", encoding="utf-8") as stdin_fh:
-            proc = subprocess.run(
-                argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", timeout=EVALUATION_TIMEOUT_SECONDS,
-            )
+            try:
+                proc = subprocess.run(
+                    argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", timeout=EVALUATION_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as e:
+                # Real bug found by Ted, 2026-12-06: subprocess.TimeoutExpired
+                # is NOT a RuntimeError, so this used to propagate straight
+                # past scripts/aag_cli.py's `except RuntimeError` around its
+                # own evaluate() call -- the CLI died with a raw traceback
+                # instead of its own intended "draft saved, evaluation
+                # failed, re-run to retry" message. Reproduced live, twice,
+                # on ted-v2's very first real draft attempt (retried fine
+                # both times -- latency-dependent, not deterministic).
+                raise RuntimeError(
+                    f"evaluation spawn timed out after {EVALUATION_TIMEOUT_SECONDS}s "
+                    f"(SAFEHOUSE_AAG_EVALUATION_TIMEOUT_SECONDS to adjust) -- retrying the "
+                    f"same draft often succeeds, since this is latency-dependent, not deterministic"
+                ) from e
     finally:
         os.unlink(tmp_path)
 
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"evaluation spawn produced non-JSON output (returncode={proc.returncode}): "
-            f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
-        ) from e
+        parsed = _parse_json_object(proc.stdout, "evaluation spawn's own CLI output")
+    except RuntimeError as e:
+        raise RuntimeError(f"{e} (returncode={proc.returncode}, stderr={proc.stderr!r})") from e
 
     if parsed.get("is_error"):
         raise RuntimeError(f"evaluation spawn returned is_error=True: {parsed.get('result')!r}")
@@ -131,10 +177,7 @@ def evaluate(name: str, description: str, code: str) -> dict:
     if not result_text:
         raise RuntimeError(f"evaluation spawn produced no result text: {parsed!r}")
 
-    try:
-        verdict_obj = json.loads(result_text)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"evaluation result was not valid JSON: {result_text!r}") from e
+    verdict_obj = _parse_json_object(result_text, "evaluation verdict")
 
     for required in ("verdict", "message"):
         if required not in verdict_obj:

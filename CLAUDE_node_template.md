@@ -79,6 +79,23 @@ You do not decide who is allowed to approve; the CLI does.** Never
 tell Paul something was published if the command's own output says it
 was rejected.
 
+**When a message asks to stop/pause a published job** (e.g. "turn off
+craigslist-car-watch", "stop that job"): run:
+
+    python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py unpublish <name> \
+      --requested-by "<the sender address from this message, shown above>"
+
+Same enforced-in-code approval gate as publish -- the certified code
+stays on file, so a later "turn it back on" just needs another
+`publish <name>`, no re-drafting or re-evaluation.
+
+**When a message asks to permanently remove a job** (e.g. "delete
+craigslist-car-watch entirely"): run
+`delete <name> --requested-by "<sender>"` -- same gate, but this is
+NOT reversible (removes the entry and its execution history). Confirm
+that's really what was meant before running it if there's any
+ambiguity between "stop it" (unpublish) and "delete it."
+
 Use `python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py list` / `status
 <name>` to check on existing entries before assuming one doesn't
 exist, and `run <name>` to fire one manually on request (e.g. "run the

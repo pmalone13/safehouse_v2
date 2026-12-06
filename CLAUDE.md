@@ -375,6 +375,75 @@ web/dashboard view of `aag.db` (the only way to inspect an entry today
 is `aag_cli.py status`/`list`, via text/SSH) -- a natural fit for the
 still-unbuilt admin webapp discussed separately.
 
+### Iteration 4 (2026-12-06): fixes from Ted's own real pilot review on ted-v2
+
+Ted independently pulled, configured, and ran a full real pilot cycle
+on ted-v2 (not just reviewed the diff) -- reconfirmed everything in the
+PILOT section above, then found two real bugs plus one missing feature,
+all fixed here:
+
+1. **Evaluation timeout too tight, and not caught cleanly.** Ted
+   measured real `claude -p` round trips on ted-v2 at 90-115s for a
+   trivial, tool-free evaluation prompt (32-52s of that pure CLI/
+   account startup overhead, nothing AAG-specific) -- almost no margin
+   under the old hardcoded 120s. Worse, `subprocess.TimeoutExpired` is
+   not a `RuntimeError`, so it propagated straight past `aag_cli.py`'s
+   `except RuntimeError` and crashed the CLI with a raw traceback
+   instead of its own intended "draft saved, evaluation failed, re-run
+   to retry" message -- reproduced live, twice, on ted-v2's very first
+   real draft (a retry of the same draft succeeded both times).
+   `EVALUATION_TIMEOUT_SECONDS` raised to 240 and made configurable via
+   `SAFEHOUSE_AAG_EVALUATION_TIMEOUT_SECONDS` (matching
+   `coordinator.py`'s own `SPAWN_TIMEOUT_SECONDS` pattern);
+   `TimeoutExpired` now caught and re-raised as `RuntimeError` with a
+   clear message. Verified with a real forced-timeout call (env var set
+   to 0.5s) through the actual `draft` CLI path -- confirmed the
+   friendly message prints, no traceback.
+2. **A second, different stdout-corruption bug the earlier
+   `_strip_artifact()` fix doesn't cover.** On 2 of several evaluation
+   spawns, `claude -p`'s stdout held the complete, valid JSON result
+   followed by an unrelated trailing line appended AFTER the JSON
+   closes (observed: `"Client.listTools() called but server does not
+   advertise tools capability - returning empty list"` -- looks like
+   an MCP connector logging a diagnostic to stdout instead of stderr).
+   This corrupts the raw stream BEFORE parsing starts, so
+   `_strip_artifact()` (which only cleans fields inside an
+   already-parsed object) never gets a chance to run; a plain
+   `json.loads()` fails outright with "Extra data." Fixed with a new
+   `_parse_json_object()` helper (`json.JSONDecoder().raw_decode()`,
+   extracts just the first complete object, logs a warning if anything
+   trailed it) applied to BOTH of `aag_evaluator.py`'s parse sites, AND
+   ported into `core/coordinator.py`'s own `spawn_claude()` parsing --
+   Ted explicitly flagged that coordinator.py does the identical
+   `json.loads(proc.stdout)` pattern on the same kind of CLI output and
+   "should probably eventually get" the same treatment. Verified
+   against the exact reported failure shape (a JSON object followed by
+   that literal trailing line) -- correctly extracts the object,
+   ignores the rest.
+3. **No way to stop or remove a published entry.** Ted had to hand-
+   delete its own test entries via raw sqlite to clean up, since a
+   published cron entry otherwise fires forever with no CLI path to
+   turn it off. Added `aag_cli.py unpublish <name> --requested-by` (same
+   hard approval gate as publish -- stopping someone else's monitoring
+   job is just as sensitive as starting one; sets a new `retired`
+   status, kept deliberately distinct from `disabled` since one means
+   "failed evaluation" and the other means "a human chose to turn this
+   off") and `delete <name> --requested-by` (full, non-reversible
+   removal, same gate, works on an entry in any status). A real,
+   related bug caught applying this: `aag_db.get_active()` only ever
+   checked for a non-empty `active_python`, never `verification_status`
+   itself -- meaning a retired entry's own snapshot would have stayed
+   silently runnable via manual `run`, even though "turn it off" should
+   mean fully off. Fixed to require `verification_status == 'published'`
+   too. `publish()`'s own status gate extended to also accept
+   `retired`, so re-activating is a cheap direct re-publish (the
+   evaluated submission snapshot is untouched by retiring), no
+   re-drafting or re-evaluation needed. Verified the complete lifecycle
+   live: publish -> unauthorized unpublish attempt (rejected) ->
+   authorized unpublish -> manual run correctly blocked while retired
+   -> republish with no re-evaluation -> manual run working again ->
+   delete -> confirmed genuinely gone.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus

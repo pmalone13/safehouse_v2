@@ -13,6 +13,8 @@ Commands:
   draft <name> --description-file PATH --code-file PATH --created-by EMAIL
                [--trigger-type cron --cron-expr "0 9,18 * * *"]
   publish <name> --requested-by EMAIL
+  unpublish <name> --requested-by EMAIL   (stops firing; code stays certified, re-publish anytime)
+  delete <name> --requested-by EMAIL      (full removal, not reversible)
   run <name> [--actor EMAIL] [--trigger-type manual]
   list
   status <name>
@@ -100,9 +102,10 @@ def cmd_publish(args) -> int:
     if entry is None:
         print(f"ERROR: no such AAG entry: {args.name!r}")
         return 1
-    if entry["verification_status"] not in ("enabled", "warn"):
+    if entry["verification_status"] not in ("enabled", "warn", "retired"):
         print(f"REJECTED: entry {args.name!r} has verification_status={entry['verification_status']!r} "
-              f"-- only 'enabled' or 'warn' entries can be published.")
+              f"-- only 'enabled', 'warn', or 'retired' entries can be published. "
+              f"('retired' re-publishes the same already-certified snapshot with no re-evaluation needed.)")
         return 1
     # Re-checked here too, not just at draft time -- capabilities can
     # change between drafting and publishing, and publish is the step
@@ -122,6 +125,52 @@ def cmd_publish(args) -> int:
           f"({entry['trigger_config']})." if entry["trigger_type"] else
           f"Published AAG entry {args.name!r} (approved by {args.requested_by}). "
           f"No trigger configured -- it will only ever fire via a manual 'run'.")
+    return 0
+
+
+def cmd_unpublish(args) -> int:
+    """Added 2026-12-06 after Ted found there was no way to stop a
+    published cron entry at all short of hand-editing sqlite directly.
+    Same hard approval-gate as publish -- turning OFF someone else's
+    monitoring job is just as sensitive as turning one on."""
+    config = load_config()
+    if args.requested_by not in config.aag_authorized_approvers:
+        print(f"REJECTED: {args.requested_by!r} is not a configured AAG authorized approver on this node. "
+              f"Nothing unpublished.")
+        return 1
+    entry = aag_db.get(args.name)
+    if entry is None:
+        print(f"ERROR: no such AAG entry: {args.name!r}")
+        return 1
+    if entry["verification_status"] != "published":
+        print(f"REJECTED: entry {args.name!r} has verification_status={entry['verification_status']!r} "
+              f"-- only a currently 'published' entry can be unpublished.")
+        return 1
+    aag_db.retire(args.name)
+    print(f"Unpublished (retired) AAG entry {args.name!r} (requested by {args.requested_by}). "
+          f"It will no longer fire, scheduled or manual. The certified code is still on file -- "
+          f"'publish {args.name}' again re-activates it immediately, no re-evaluation needed.")
+    return 0
+
+
+def cmd_delete(args) -> int:
+    """Added 2026-12-06, same request as unpublish -- full removal
+    rather than just stopping firing. Same approval gate. Works on an
+    entry in any status (draft/evaluating/enabled/warn/disabled/
+    published/retired) -- deleting a never-published draft is ordinary
+    cleanup and needs no special-casing."""
+    config = load_config()
+    if args.requested_by not in config.aag_authorized_approvers:
+        print(f"REJECTED: {args.requested_by!r} is not a configured AAG authorized approver on this node. "
+              f"Nothing deleted.")
+        return 1
+    entry = aag_db.get(args.name)
+    if entry is None:
+        print(f"ERROR: no such AAG entry: {args.name!r}")
+        return 1
+    aag_db.delete(args.name)
+    print(f"Deleted AAG entry {args.name!r} (requested by {args.requested_by}), including its execution "
+          f"history. This is not reversible.")
     return 0
 
 
@@ -181,6 +230,16 @@ def main() -> int:
     p_publish.add_argument("name")
     p_publish.add_argument("--requested-by", required=True)
     p_publish.set_defaults(func=cmd_publish)
+
+    p_unpublish = sub.add_parser("unpublish")
+    p_unpublish.add_argument("name")
+    p_unpublish.add_argument("--requested-by", required=True)
+    p_unpublish.set_defaults(func=cmd_unpublish)
+
+    p_delete = sub.add_parser("delete")
+    p_delete.add_argument("name")
+    p_delete.add_argument("--requested-by", required=True)
+    p_delete.set_defaults(func=cmd_delete)
 
     p_run = sub.add_parser("run")
     p_run.add_argument("name")

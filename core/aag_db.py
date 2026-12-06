@@ -11,7 +11,16 @@ runs and can never be skipped; the semantic evaluation judges whether
 the code matches its description) -> published (an active snapshot
 frozen from the evaluation fields, now the ONLY thing a trigger ever
 fires -- never the live draft, so further edits don't affect an
-already-running schedule until re-published).
+already-running schedule until re-published) -> retired (a published
+entry that was explicitly turned off -- added 2026-12-06 after Ted
+found there was no way to stop a published cron entry at all short of
+hand-editing the sqlite file directly. Kept distinct from 'disabled'
+deliberately: 'disabled' means "failed evaluation," 'retired' means "a
+human chose to turn this off" -- conflating the two would make a
+later `status` read confusing. A retired entry can be re-published
+directly (no re-evaluation needed) since its evaluated submission
+snapshot is untouched -- retiring only ever stops firing, it never
+discards the certified code.
 
 One SQLite file per node (aag.db), same per-node-local convention as
 queue.db/store.db.
@@ -165,12 +174,43 @@ def publish(name: str) -> None:
 def get_active(name: str) -> dict | None:
     """Returns the CURRENTLY PUBLISHED, certified snapshot only -- never
     the live draft. This is the one function a scheduler/firing path
-    is allowed to read from."""
+    is allowed to read from. Requires verification_status == 'published'
+    specifically (not just a non-empty active_python) -- a retired entry
+    keeps its active_* snapshot on file for a cheap re-publish later, but
+    must NOT still be runnable (manually or otherwise) while retired, or
+    "turn this off" wouldn't actually stop it."""
     entry = get(name)
-    if entry is None or not entry.get("active_python"):
+    if entry is None or entry["verification_status"] != "published" or not entry.get("active_python"):
         return None
     return {"name": name, "description": entry["active_description"], "python_code": entry["active_python"],
             "trigger_type": entry["trigger_type"], "trigger_config": entry["trigger_config"]}
+
+
+def retire(name: str) -> None:
+    """Stops a published entry from firing (scheduled or manual) --
+    callers MUST have already verified the requester is an authorized
+    approver BEFORE calling this, same split of responsibility as
+    publish() itself. Does NOT clear active_description/active_python --
+    the certified snapshot stays on file so a later publish() can
+    re-activate it directly, no re-evaluation needed."""
+    conn = _connect()
+    conn.execute(
+        "UPDATE aag_entries SET verification_status = 'retired', updated_at = ? WHERE name = ?",
+        (_now(), name),
+    )
+    conn.commit()
+    conn.close()
+
+
+def delete(name: str) -> None:
+    """Fully removes an entry and its execution history -- callers MUST
+    have already verified the requester is an authorized approver
+    BEFORE calling this. Unlike retire(), this is not reversible."""
+    conn = _connect()
+    conn.execute("DELETE FROM aag_entries WHERE name = ?", (name,))
+    conn.execute("DELETE FROM aag_executions WHERE entry_name = ?", (name,))
+    conn.commit()
+    conn.close()
 
 
 def list_published_with_trigger(trigger_type: str) -> list[dict]:

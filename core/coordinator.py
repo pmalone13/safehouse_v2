@@ -36,6 +36,30 @@ from core.logging_setup import get_logger
 
 log = get_logger("core.coordinator")
 
+
+def _parse_json_object(text: str, context: str) -> dict:
+    """Extracts just the first complete JSON object from `text` and
+    ignores anything trailing, rather than assuming the whole string is
+    exactly one JSON document. Added after Ted found a real case of
+    this in core/aag_evaluator.py's own spawn parsing (claude -p's
+    stdout held a complete, valid JSON result followed by an unrelated
+    trailing line -- looked like an MCP connector logging a diagnostic
+    to stdout instead of stderr) and flagged that coordinator.py's own
+    spawn parsing "should probably eventually get" the same defensive
+    treatment, since it does the identical json.loads(proc.stdout)
+    pattern on the same kind of CLI output."""
+    decoder = json.JSONDecoder()
+    try:
+        obj, end_index = decoder.raw_decode(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"{context}: could not find a valid JSON object in: {text!r}") from e
+    trailing = text[end_index:].strip()
+    if trailing:
+        log.warning("%s: ignored %d byte(s) of trailing content after the JSON object: %r",
+                    context, len(trailing), trailing[:200])
+    return obj
+
+
 CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
 PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
@@ -220,12 +244,9 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
         os.unlink(tmp_path)
 
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"claude spawn produced non-JSON output (returncode={proc.returncode}): "
-            f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
-        ) from e
+        parsed = _parse_json_object(proc.stdout, "claude spawn's own CLI output")
+    except RuntimeError as e:
+        raise RuntimeError(f"{e} (returncode={proc.returncode}, stderr={proc.stderr!r})") from e
 
     if parsed.get("is_error"):
         raise RuntimeError(f"claude spawn returned is_error=True: {parsed.get('result')!r}")
