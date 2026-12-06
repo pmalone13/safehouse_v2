@@ -21,6 +21,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from core import store
 from core.logging_setup import get_logger
@@ -54,7 +55,21 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _build_context(entry_name: str, log_buffer: list, notify_fn) -> dict:
+def _now_hour_in_timezone(tz_name: str) -> int:
+    """Added 2026-12-06 building the real Craigslist pilot entry: the
+    scheduler (scripts/aag_scheduler.py) matches cron expressions
+    against plain UTC, with no timezone concept at all -- a fixed UTC
+    cron expression for "9am/6pm Eastern" would silently drift an hour
+    every DST transition (Nov/March), exactly the problem Ted's own
+    legacy cron_suv_watch.py explicitly engineered around (hourly cron
+    + its own real America/New_York wall-clock check in Python, rather
+    than hardcoding UTC hours). Same fix, generalized as a sandbox
+    primitive: trigger hourly (`0 * * * *`) and have the entry's own
+    code gate on the real local hour via this function."""
+    return datetime.now(ZoneInfo(tz_name)).hour
+
+
+def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: str) -> dict:
     state_prefix = f"aag:{entry_name}:"
 
     def get_state(key: str):
@@ -78,20 +93,32 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn) -> dict:
         "log": entry_log,
         "notify": notify,
         "now_iso": _now_iso,
+        "now_hour_in_timezone": _now_hour_in_timezone,
+        # Added 2026-12-06 building the real Craigslist pilot entry: a
+        # wall-clock-gated entry (e.g. "only actually search at 9am/6pm
+        # Eastern, even though the cron trigger itself fires hourly")
+        # would otherwise ALSO silently no-op on a manual `run` used
+        # purely to test it on demand -- the gate lives in the entry's
+        # own code, with no other way to distinguish "a real scheduled
+        # firing" from "someone asking to test it right now." Exposing
+        # trigger_type lets an entry's own code choose to skip its gate
+        # specifically for trigger_type == "manual", without weakening
+        # the gate for genuine scheduled firings.
+        "trigger_type": trigger_type,
         "sleep": lambda seconds: time.sleep(min(seconds, 5)),  # bounded -- see NO TIMEOUT ENFORCEMENT above
         "json": _json_module,
         "re": _re_module,
     }
 
 
-def run(code: str, entry_name: str, notify_fn) -> tuple[dict, list[str]]:
+def run(code: str, entry_name: str, notify_fn, trigger_type: str = "manual") -> tuple[dict, list[str]]:
     """Executes `code` under a restricted __builtins__ with the context
     above. Returns (namespace, log_lines) -- log_lines is whatever the
     entry's own log()/notify() calls recorded, for the caller to persist
     as this firing's audit-log output. Raises AagSandboxError on any
     compile or runtime failure."""
     log_buffer: list[str] = []
-    namespace = _build_context(entry_name, log_buffer, notify_fn)
+    namespace = _build_context(entry_name, log_buffer, notify_fn, trigger_type)
     namespace["__builtins__"] = SAFE_BUILTINS
     try:
         compiled = compile(code, f"<aag:{entry_name}>", "exec")

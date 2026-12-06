@@ -54,7 +54,7 @@ def run_entry(name: str, actor: str, trigger_type: str, notify_address: str | No
 
     notify_fn = _make_notify_fn(notify_address)
     try:
-        _namespace, log_lines = sandbox_run(entry["python_code"], name, notify_fn)
+        _namespace, log_lines = sandbox_run(entry["python_code"], name, notify_fn, trigger_type=trigger_type)
         outcome = "done"
         log_output = "\n".join(log_lines) if log_lines else "(no log output)"
     except AagSandboxError as exc:

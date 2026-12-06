@@ -444,6 +444,112 @@ all fixed here:
    -> republish with no re-evaluation -> manual run working again ->
    delete -> confirmed genuinely gone.
 
+### Iteration 5 (2026-12-06): real pilot AAG entry -- Craigslist SUV watch
+
+Ported Ted's own legacy `cron_suv_watch.py` (a real, working production
+job) into a genuine certified AAG entry, not another synthetic test.
+Two real, non-obvious findings along the way, both fixed in the shared
+runtime rather than worked around in just this one entry:
+
+- **Craigslist's search-results page is JavaScript-rendered** --
+  confirmed by fetching the real live page directly: the visible
+  listing grid (`cl-static-search-result`) is empty in a plain HTTP
+  response, rendered client-side. The only extractable data via
+  `http_get` is the page's own `<script type="application/ld+json"
+  id="ld_searchpage_results">` SEO block -- title/price/location only,
+  no listing URL, no mileage/title-status (those live on each
+  listing's own page, reached via a URL this block doesn't provide).
+  This is a real, structural limitation of AAG's sandbox (plain
+  `urllib`, no browser) versus legacy Ted's own approach (a live Claude
+  turn with WebFetch) -- not a bug, but an honest scope difference,
+  stated explicitly in both the entry's description and its own email
+  output rather than silently degraded.
+- **The scheduler has no timezone concept -- a real, generalizable
+  gap.** `scripts/aag_scheduler.py` matches cron fields against plain
+  UTC; a fixed UTC expression for "9am/6pm Eastern" would silently
+  drift an hour every DST transition, the exact problem Ted's legacy
+  job explicitly engineered around (hourly cron + its own real
+  America/New_York wall-clock check in Python). Fixed the same way,
+  generalized as a new sandbox primitive: `core/aag_sandbox.py` gained
+  `now_hour_in_timezone(tz_name)` (real `zoneinfo`, host-side only --
+  the restricted sandbox still can't import anything itself); the
+  entry fires on a trigger of `0 * * * *` (hourly) and gates its own
+  logic on the real Eastern hour. **Real, Windows-specific bug found
+  applying this**: `zoneinfo.ZoneInfo()` failed outright on this
+  machine with `ZoneInfoNotFoundError` -- Windows Python has no
+  OS-level IANA tz database the way Linux does. Fixed by adding
+  `tzdata` to `requirements.txt` (a harmless no-op on Linux, which
+  already has it).
+- **A related design gap, found wanting to actually test this on
+  demand**: the Eastern-hour gate lives in the entry's OWN code, so a
+  manual `run` would ALSO silently no-op outside 9am/6pm -- no way to
+  test it right now without literally waiting for the clock. Fixed by
+  exposing `trigger_type` itself as a new sandbox context value, so an
+  entry's own code can choose to skip a schedule-gate specifically for
+  `trigger_type == "manual"` without weakening it for genuine scheduled
+  firings. `core/aag_runner.run_entry()`'s existing `trigger_type`
+  parameter now flows through to `aag_sandbox.run()` to make this
+  possible.
+
+Dedup uses `get_state`/`set_state` (a bounded, 500-entry list of
+`title|price|location` keys) rather than legacy Ted's markdown-file
+record, since AAG entries have no project-file concept of their own --
+a deliberate adaptation, not a literal port.
+
+Verified against REAL live Craigslist data, not synthetic: the real
+`ld+json` parsing, filtering (year<=2012/miles<110k already applied via
+the search URL's own params, price<$10k as the notify gate), and dedup
+logic all confirmed against the actual DC (46 listings) and Annapolis
+(2 listings) regions -- a first manual run found 32 genuine
+under-$10,000 matches and correctly called `notify()`; an immediate
+second run found 0 new matches, confirming dedup works. Full draft ->
+evaluate (real verdict: `enabled`) -> publish -> manual run -> delete
+cycle run through the actual `aag_cli.py`, not simulated.
+
+**Deployment**: built and verified on Bill's own dev copy, then handed
+to Ted to draft/evaluate/publish for real on ted-v2 and deliver an
+actual test email to Paul -- this entry was deliberately NOT kept
+published on Bill's own side, since Ted's account is the one with a
+real inbox Paul is watching for this specific test.
+
+## WEBAPP FOR LOGS/PAIRS/AAG -- SCOPED, NOT YET BUILT (2026-12-06)
+
+Still zero code -- confirmed by direct repo search, nothing has started.
+Scoping it out, deferred until after the AAG pilot proved solid (now
+done). Shape agreed earlier in the original architecture-merge
+discussion, restated here as the actual plan:
+
+- **One shared shell in `core`**, node-agnostic: logs (from `logs.db`,
+  via a small query helper mirroring bayhouse's own `logs_query.py`),
+  AAG entries/executions (from `aag.db` -- `list_entries`/`get`/
+  `get_executions` already exist as the data layer, just need routes +
+  HTML on top), queue history (`queue.db`), and basic process/health
+  info. Every node gets this for free, zero node-specific code needed.
+- **Node-specific views are driver plugins mounted on top** -- Bill's
+  own eventual Devices/Pairings UI, Ted's travel webapp -- each its own
+  package in that NODE's Projects repo (not shared `safehouse_v2`),
+  mounting its own routes onto the same shared process/port. Mirrors
+  bayhouse's own `bird_dashboard_server.py` convention exactly: one
+  process, every package (`automations/`, `people/`, `rules/`,
+  `pairings/`) mounts its own routes independently.
+- **Framework choice, not yet decided**: bayhouse's own dashboard is
+  plain Flask-equivalent (a bare HTTP server + hand-rolled routes, no
+  ORM/templating framework) -- likely the right default here too,
+  consistent with this whole project's "plain Python over managed
+  platforms" philosophy, but worth a deliberate pick rather than
+  defaulting silently once this actually gets built.
+- **Auth/access**: every node already runs reachable only over
+  Tailscale (the MCP server's own firewall scoping) -- the dashboard
+  could ride the same assumption (no separate login layer needed,
+  unlike bayhouse's own session-cookie gate) since reaching it at all
+  already implies being on the tailnet. Worth confirming with Paul
+  before building, not assumed.
+- **Not scoped yet, deliberately**: exact route list, HTML/CSS
+  approach, whether this replaces `aag_cli.py status`/`list` or lives
+  alongside it (text interface stays regardless, for the text-authoring
+  loop itself -- this is a VIEWING convenience, not a new authoring
+  path).
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus

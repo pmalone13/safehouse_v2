@@ -4,3 +4,4 @@ google-api-python-client
 google-auth
 google-auth-oauthlib
 anyio
+tzdata  # Windows Python has no OS-level IANA tz database (unlike Linux); needed for zoneinfo to resolve real timezone names like America/New_York -- harmless no-op on Linux, which already has it
