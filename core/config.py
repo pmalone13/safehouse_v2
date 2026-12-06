@@ -33,6 +33,9 @@ class NodeConfig:
     gmail_token_path: Path | None
     paul_email_ingest_query: str
     paul_email_ingest_mode: str
+    aag_authorized_approvers: set
+    aag_notify_address: str | None
+    aag_scheduler_poll_seconds: int
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -70,6 +73,16 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         # is unaffected either way -- it never polls, just sends, so
         # there's nothing to race.
         paul_email_ingest_mode=raw.get("paul_email_ingest_mode", "poll"),
+        # The hard, code-level enforcement point for "who is allowed to
+        # certify/publish an AAG entry" -- deliberately a plain config
+        # list checked inside scripts/aag_cli.py's publish command
+        # itself, never something a spawned conversational turn is
+        # merely instructed (via its own prompt) to respect. A prompt
+        # telling the LLM "only publish if the sender is approved" is
+        # not a security boundary on its own; this is.
+        aag_authorized_approvers=set(raw.get("aag_authorized_approvers", [])),
+        aag_notify_address=raw.get("aag_notify_address"),
+        aag_scheduler_poll_seconds=raw.get("aag_scheduler_poll_seconds", 30),
     )
 
 

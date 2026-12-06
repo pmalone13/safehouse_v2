@@ -9,5 +9,8 @@
   "gmail_account": "tedassistent@gmail.com",
   "gmail_client_secret_path": ".gmail_client_secret.json",
   "gmail_token_path": ".gmail_token.json",
-  "paul_email_ingest_query": "in:inbox"
+  "paul_email_ingest_query": "in:inbox",
+  "aag_authorized_approvers": ["pmalone13@gmail.com"],
+  "aag_notify_address": "pmalone13@gmail.com",
+  "aag_scheduler_poll_seconds": 30
 }

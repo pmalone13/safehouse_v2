@@ -1,0 +1,220 @@
+"""AAG (AI Air Gap) entry storage -- the certified-execution lifecycle
+for recurring/scheduled logic, mirroring bayhouse's own Pairing model
+(pair_description/pair_python draft -> submission snapshot -> Claude
+evaluation -> verification_status -> publish freezes an active
+snapshot) but authored and approved entirely through the conversational
+text interface rather than a web UI.
+
+Lifecycle: draft (description+code written, not yet evaluated) ->
+evaluating -> enabled|warn|disabled (deterministic safety check always
+runs and can never be skipped; the semantic evaluation judges whether
+the code matches its description) -> published (an active snapshot
+frozen from the evaluation fields, now the ONLY thing a trigger ever
+fires -- never the live draft, so further edits don't affect an
+already-running schedule until re-published).
+
+One SQLite file per node (aag.db), same per-node-local convention as
+queue.db/store.db.
+"""
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent.parent / "aag.db"
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS aag_entries (
+            name TEXT PRIMARY KEY,
+            description TEXT NOT NULL,
+            python_code TEXT NOT NULL,
+            submission_description TEXT,
+            submission_python TEXT,
+            evaluation_verdict TEXT,
+            evaluation_message TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'draft',
+            active_description TEXT,
+            active_python TEXT,
+            trigger_type TEXT,
+            trigger_config TEXT,
+            created_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            activated_at TEXT,
+            last_fired_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS aag_executions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_name TEXT NOT NULL,
+            trigger_type TEXT NOT NULL,
+            actor TEXT,
+            fired_at TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            log_output TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def draft(name: str, description: str, python_code: str, created_by: str,
+          trigger_type: str = "", trigger_config: dict | None = None) -> None:
+    """Creates a new entry in 'draft' status, or overwrites an existing
+    one's draft fields (re-drafting resets verification_status back to
+    'draft' -- a prior evaluation/approval never silently carries over
+    onto genuinely different code)."""
+    conn = _connect()
+    now = _now()
+    conn.execute("""
+        INSERT INTO aag_entries
+            (name, description, python_code, verification_status, trigger_type,
+             trigger_config, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET
+            description = excluded.description,
+            python_code = excluded.python_code,
+            verification_status = 'draft',
+            evaluation_verdict = NULL,
+            evaluation_message = NULL,
+            trigger_type = excluded.trigger_type,
+            trigger_config = excluded.trigger_config,
+            updated_at = excluded.updated_at
+    """, (name, description, python_code, trigger_type,
+          json.dumps(trigger_config or {}), created_by, now, now))
+    conn.commit()
+    conn.close()
+
+
+def get(name: str) -> dict | None:
+    conn = _connect()
+    row = conn.execute("SELECT * FROM aag_entries WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        conn.close()
+        return None
+    cols = [d[0] for d in conn.execute("SELECT * FROM aag_entries WHERE name = ?", (name,)).description]
+    conn.close()
+    entry = dict(zip(cols, row))
+    entry["trigger_config"] = json.loads(entry["trigger_config"] or "{}")
+    return entry
+
+
+def list_entries() -> list[dict]:
+    conn = _connect()
+    rows = conn.execute("SELECT name, verification_status, trigger_type FROM aag_entries ORDER BY name").fetchall()
+    conn.close()
+    return [{"name": r[0], "verification_status": r[1], "trigger_type": r[2]} for r in rows]
+
+
+def set_evaluation(name: str, verdict: str, message: str) -> None:
+    """verdict is one of 'enabled'/'warn'/'disabled' -- same vocabulary
+    as bayhouse's own Pairing verification_status, chosen deliberately
+    so the concept transfers directly for anyone already familiar with
+    it. Snapshots the current draft into submission_* at the same time
+    (mirrors bayhouse's 'Test' click freezing authoring into
+    Submission) so a later edit to the live draft can never retroactively
+    change what this evaluation actually reviewed."""
+    conn = _connect()
+    row = conn.execute("SELECT description, python_code FROM aag_entries WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        conn.close()
+        raise KeyError(f"no such AAG entry: {name!r}")
+    conn.execute("""
+        UPDATE aag_entries SET
+            submission_description = ?, submission_python = ?,
+            evaluation_verdict = ?, evaluation_message = ?,
+            verification_status = ?, updated_at = ?
+        WHERE name = ?
+    """, (row[0], row[1], verdict, message, verdict, _now(), name))
+    conn.commit()
+    conn.close()
+
+
+def publish(name: str) -> None:
+    """Freezes the evaluation snapshot into the active snapshot --
+    callers MUST have already verified verification_status is
+    'enabled' or 'warn' AND that the requester is an authorized
+    approver BEFORE calling this; this function itself does not
+    re-check either (see scripts/aag_cli.py's publish command, the
+    only intended caller, for where both checks actually happen)."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT submission_description, submission_python FROM aag_entries WHERE name = ?", (name,)
+    ).fetchone()
+    if row is None or row[0] is None:
+        conn.close()
+        raise ValueError(f"entry {name!r} has no evaluated submission to publish")
+    conn.execute("""
+        UPDATE aag_entries SET
+            active_description = ?, active_python = ?,
+            verification_status = 'published', updated_at = ?, activated_at = ?
+        WHERE name = ?
+    """, (row[0], row[1], _now(), _now(), name))
+    conn.commit()
+    conn.close()
+
+
+def get_active(name: str) -> dict | None:
+    """Returns the CURRENTLY PUBLISHED, certified snapshot only -- never
+    the live draft. This is the one function a scheduler/firing path
+    is allowed to read from."""
+    entry = get(name)
+    if entry is None or not entry.get("active_python"):
+        return None
+    return {"name": name, "description": entry["active_description"], "python_code": entry["active_python"],
+            "trigger_type": entry["trigger_type"], "trigger_config": entry["trigger_config"]}
+
+
+def list_published_with_trigger(trigger_type: str) -> list[dict]:
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT name, active_description, active_python, trigger_config, last_fired_at FROM aag_entries "
+        "WHERE verification_status = 'published' AND trigger_type = ?",
+        (trigger_type,),
+    ).fetchall()
+    conn.close()
+    return [
+        {"name": r[0], "description": r[1], "python_code": r[2],
+         "trigger_config": json.loads(r[3] or "{}"), "last_fired_at": r[4]}
+        for r in rows
+    ]
+
+
+def mark_fired(name: str, fired_at_iso: str) -> None:
+    conn = _connect()
+    conn.execute("UPDATE aag_entries SET last_fired_at = ? WHERE name = ?", (fired_at_iso, name))
+    conn.commit()
+    conn.close()
+
+
+def record_execution(entry_name: str, trigger_type: str, actor: str, outcome: str, log_output: str = "") -> None:
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO aag_executions (entry_name, trigger_type, actor, fired_at, outcome, log_output) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (entry_name, trigger_type, actor, _now(), outcome, log_output),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_executions(entry_name: str, limit: int = 20) -> list[dict]:
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT trigger_type, actor, fired_at, outcome, log_output FROM aag_executions "
+        "WHERE entry_name = ? ORDER BY id DESC LIMIT ?",
+        (entry_name, limit),
+    ).fetchall()
+    conn.close()
+    return [
+        {"trigger_type": r[0], "actor": r[1], "fired_at": r[2], "outcome": r[3], "log_output": r[4]}
+        for r in rows
+    ]

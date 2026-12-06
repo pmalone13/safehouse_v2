@@ -217,6 +217,164 @@ non-matching message correctly fell through untouched, and the live
 redeployed stub logged `ingest_mode='disabled'` / `ingested 0` while
 still successfully delivering a pending reply.
 
+## AAG (AI AIR GAP) -- CERTIFIED EXECUTION, AUTHORED/APPROVED VIA TEXT (added 2026-12-06)
+
+A direct consequence of confirming `core/coordinator.py` runs every
+spawned turn with `--permission-mode bypassPermissions` and no
+`--allowedTools` restriction at all: full, unrestricted, unaudited
+Read/Write/Bash access, every single turn, with zero gate between an
+LLM deciding to do something and it actually happening. That's fine --
+even necessary -- for open-ended conversational work, but it's the
+wrong model for anything meant to run UNATTENDED and REPEATEDLY on a
+schedule. AAG is bayhouse's own Pairing model (Description+Python,
+frozen submission snapshot, deterministic safety check + semantic
+evaluation, verification_status lifecycle, publish freezes an ACTIVE
+snapshot that's the only thing ever fired) ported into `safehouse_v2`,
+with one genuinely new piece: **the authoring and approval interface
+is the conversational text channel itself, not a web UI.**
+
+**Reused near-verbatim from bayhouse** (self-contained, no
+bayhouse-specific dependencies, so ported rather than reinvented):
+- `core/aag_analyzer.py` -- bayhouse's `snippets/analyzer.py`'s
+  deterministic readability check (ast.parse validity, no
+  exec/eval/compile/__import__/getattr/setattr, 300-char line cap, no
+  non-conventional single-letter variables). Runs at draft time,
+  BEFORE anything is stored -- a failing entry is rejected outright,
+  same "reject the save, never silently store something that failed"
+  convention.
+- `core/aag_sandbox.py` -- bayhouse's `snippets/engine.py`'s restricted
+  `__builtins__` + injected-context pattern. Context functions:
+  `http_get(url)`, `get_state(key)`/`set_state(key, value)` (backed by
+  `core/store.py`, scoped per entry name), `log(message)`,
+  `notify(subject, body)` (real email via the node's own Gmail
+  creds), `now_iso()`, `sleep(seconds)` (capped at 5s), plus
+  pre-imported `json`/`re` modules (the restricted builtins block
+  `__import__`, so these are handed in directly, never importable).
+  Same NO TIMEOUT ENFORCEMENT caveat as bayhouse's own engine.py.
+- `core/aag_cron.py` -- bayhouse's `rules/cron.py`, the hand-rolled
+  5-field cron parser/matcher, verbatim. Chosen over a simple
+  "every N hours" interval specifically because the pilot's own
+  real-world precedent (Ted's legacy `cron_suv_watch.py`) fires at
+  fixed wall-clock times ("9am and 6pm"), not an arbitrary interval
+  from whenever it happened to be published.
+- `core/aag_evaluator.py` -- bayhouse's `pairings/evaluation_spawner.py`'s
+  evaluation prompt and verdict vocabulary (enabled/warn/disabled),
+  invoked synchronously (not via a polling background thread) since
+  the whole draft/evaluate cycle happens within one conversational
+  turn rather than a web UI's Test-button click. Zero tool access,
+  zero write access, same principle as bayhouse's own spawn. Uses
+  `core/coordinator.py`'s safe stdin-temp-file subprocess pattern
+  (same mojibake-fix `encoding="utf-8"`) rather than passing the
+  prompt as a CLI argument, since an entry's description+code can be
+  long enough to risk the same Windows argument-length failure
+  bayhouse hit once.
+
+**New: the text-authoring/approval loop.** `scripts/aag_cli.py` is the
+ONLY way to mutate `aag.db` -- a spawned conversational turn (which
+already has full Bash access) never writes to it directly, only
+through this CLI:
+- `draft <name> --description-file --code-file --created-by
+  [--trigger-type cron --cron-expr ...]` -- runs the deterministic
+  check, stores the draft, runs the real evaluation spawn, prints a
+  human-readable summary meant to be relayed near-verbatim as the
+  turn's own reply.
+- `publish <name> --requested-by EMAIL` -- **the hard enforcement
+  point**: checks `requested_by` against `node_config.json`'s
+  `aag_authorized_approvers` list in CODE, not by trusting whatever
+  the calling LLM turn decided. A prompt telling the model "only
+  publish if the sender is approved" is not a security boundary on its
+  own; this is. Also re-checks the `python_exec`/`cron` capabilities
+  (see below) at publish time, not just draft time, since a capability
+  could change in between.
+- `run <name>` / `list` / `status <name>` -- manual firing and
+  introspection, used for both testing and Paul asking "run the X job
+  now" / "what's the status of X."
+- `CLAUDE_node_template.md` gained a dedicated AAG section teaching a
+  spawned turn exactly when/how to call each command, using the
+  message's own sender (already in its prompt) as `--created-by`/
+  `--requested-by` -- and explicitly: "you do not decide who is
+  allowed to approve; the CLI does."
+- `core/coordinator.py`'s `spawn_claude()` now passes
+  `SAFEHOUSE_V2_ROOT` (this repo's own absolute path) into the spawned
+  environment, so the prompt can reliably reference
+  `$SAFEHOUSE_V2_ROOT/scripts/aag_cli.py` regardless of what each node
+  names its sibling Projects directory.
+
+**Tied into the existing capability model** (`core/capabilities.py`),
+closing a real gap -- the 6 named capabilities existed since the first
+build but nothing actually checked them. `aag_cli.py`'s `draft`/
+`publish` both require `python_exec` (every AAG entry executes Python)
+and, for a cron-triggered entry, `cron` too -- a node without these
+granted in its own `node_config.json` cannot author or run scheduled
+jobs at all, regardless of what any conversational turn attempts.
+
+**`scripts/aag_scheduler.py`** -- a new standalone background process
+(wired into `scripts/run_node.py`), mirrors `RulesScheduler`'s shape:
+sweeps published, cron-triggered entries every
+`aag_scheduler_poll_seconds` (default 30s), fires anything due via
+`core/aag_runner.py`'s shared `run_entry()` (also used by the CLI's
+manual `run` command, so there's no separate "preview" path that could
+drift from what the scheduler actually executes), records a full
+`aag_executions` audit row every firing regardless of outcome. **Pure
+Python at firing time, no LLM call anywhere in this path** -- the AI
+only ever reasons once, at draft/evaluation time.
+
+**PILOT: verified end to end with REAL spawned `claude -p` turns, not
+simulated.** Built per Paul's own direct ask ("do the full text
+authoring loop end to end for pilot"), modeled on Ted's real
+`cron_suv_watch.py` (a Craigslist search twice daily). Confirmed live:
+1. A real spawned turn, given the message "add a job that checks
+   https://example.com twice a day... and emails me if the word
+   Example appears," correctly translated this into a `draft` call
+   with a sensible name, the right `--created-by` (the message's own
+   sender), and the right cron expression (`0 9,18 * * *`). The real
+   evaluation spawn caught a genuine logic flaw -- example.com's
+   static page text always contains "Example," so the job as
+   literally requested would notify on every single run forever, not
+   just on change -- verdict `warn`, and the turn proactively
+   surfaced this back to Paul in its own words rather than silently
+   publishing it.
+2. A second real spawned turn, given an approving reply from an
+   AUTHORIZED sender, correctly called `publish` and the entry's
+   `verification_status` genuinely flipped to `published` --
+   confirmed directly in `aag.db`, not just trusted from the reply
+   text.
+3. A third real spawned turn, given an approving reply from an
+   UNAUTHORIZED sender for a different pending entry, correctly
+   reported the rejection -- and `aag.db` confirms the entry's
+   `verification_status` genuinely never changed. The LLM turn cannot
+   bypass this gate even if it tried, because the check lives in
+   `aag_cli.py`'s own code, not in anything the turn itself decides.
+4. The scheduler was proven to actually fire (not just theoretically
+   capable of it): a published entry with a cron expression matching
+   the current minute fired on the next sweep, correctly skipped on
+   immediate re-sweep (same-minute double-fire guard), and recorded a
+   real `aag_executions` row.
+
+**Real bug found and fixed along the way, 2026-12-06**: one evaluation
+spawn's stored `message` field came back with literal trailing
+`</message>\n</invoke>\n` text appended -- confirmed via raw stored
+bytes, not a terminal-display artifact (the same false-positive class
+chased once already with Ted's own mojibake report). Intermittent, not
+reproduced on an identical follow-up call -- consistent with a
+`--json-schema` structured-output serialization boundary leak rather
+than a logic bug. Fixed defensively in `core/aag_evaluator.py`:
+strips any trailing XML-tag-like fragment from every string field
+before returning, regardless of exact root cause -- the same "never
+trust raw LLM-adjacent CLI output unsanitized" lesson bayhouse already
+learned once (a Pairing evaluation that trusted a literal `"test"`
+placeholder and silently published non-functional code).
+
+**NOT done in this pilot pass**: the actual Craigslist-scraping logic
+itself (the pilot test used a safe, synthetic `example.com` check, not
+a real Craigslist query -- deliberately, to avoid any real-world side
+effect like emailing Paul fake listings during automated testing);
+migrating Ted's real `cron_suv_watch.py` logic into a real AAG entry
+is a follow-up, not part of what this pass built. Also not done: a
+web/dashboard view of `aag.db` (the only way to inspect an entry today
+is `aag_cli.py status`/`list`, via text/SSH) -- a natural fit for the
+still-unbuilt admin webapp discussed separately.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus

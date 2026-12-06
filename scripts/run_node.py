@@ -28,7 +28,8 @@ def _spawn(label: str, *args: str) -> subprocess.Popen:
 
 
 def main() -> None:
-    labels = ("logging_server", "coordinator", "mcp_server", "email_poll_loop", "paul_email_transport")
+    labels = ("logging_server", "coordinator", "mcp_server", "email_poll_loop",
+              "paul_email_transport", "aag_scheduler")
     procs = []
     procs.append(_spawn("logging_server", "logging_server.py"))
     time.sleep(2)  # give the log server a moment before anything tries to log to it
@@ -36,6 +37,7 @@ def main() -> None:
     procs.append(_spawn("mcp_server", "-m", "transports.mcp_server"))
     procs.append(_spawn("email_poll_loop", "-m", "scripts.email_poll_loop"))
     procs.append(_spawn("paul_email_transport", "-m", "transports.paul_email_transport"))
+    procs.append(_spawn("aag_scheduler", "-m", "scripts.aag_scheduler"))
 
     # Written so scripts/stop_node.py (a SEPARATE process invocation) can
     # find and terminate these -- run_node.py's own in-process

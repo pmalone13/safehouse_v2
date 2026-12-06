@@ -202,13 +202,19 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     path."""
     argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
+    # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
+    # spawned turn's environment so its prompt (CLAUDE_node_template.md's
+    # AAG section) can reliably reference scripts/aag_cli.py regardless
+    # of what each node happens to name its sibling Projects directory
+    # (bill-v2-test uses "projects", Ted uses "ted_projects", etc.).
+    env = {**os.environ, "SAFEHOUSE_V2_ROOT": str(Path(__file__).resolve().parent.parent)}
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
         with open(tmp_path, "r", encoding="utf-8") as stdin_fh:
             proc = subprocess.run(
                 argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=str(cwd), text=True, encoding="utf-8", timeout=SPAWN_TIMEOUT_SECONDS,
+                cwd=str(cwd), text=True, encoding="utf-8", timeout=SPAWN_TIMEOUT_SECONDS, env=env,
             )
     finally:
         os.unlink(tmp_path)
