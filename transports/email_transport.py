@@ -34,7 +34,18 @@ def ingest(service, node_name: str) -> int:
     for peer_name, peer in load_peers().items():
         if not peer.email_address or not peer.fernet_key_path:
             continue
-        key = _load_key(peer.fernet_key_path)
+        try:
+            key = _load_key(peer.fernet_key_path)
+        except OSError as exc:
+            # A missing/unreadable key file for ONE peer (e.g. not yet
+            # generated/shared) must not kill ingest for every other
+            # peer -- found live on ted-v2: fernet_bill.txt/fernet_rufus.txt
+            # don't exist yet, which was failing this whole function with
+            # no try/except at all. Skip just this peer, retry next poll
+            # once the key actually exists.
+            log.warning("skipping peer %r this cycle -- can't read key file %s: %s",
+                        peer_name, peer.fernet_key_path, exc)
+            continue
         messages = google_client.list_new_messages(
             service, query=f"from:{peer.email_address} has:attachment", max_results=10
         )
@@ -100,7 +111,17 @@ def deliver_pending_replies(service) -> int:
             log.warning("message id=%s has no resolvable peer '%s' to reply to", row["id"], row["source"])
             queue_db.mark_replied(row["id"])  # don't retry forever on a config error
             continue
-        key = _load_key(peer.fernet_key_path)
+        try:
+            key = _load_key(peer.fernet_key_path)
+        except OSError as exc:
+            # Same fix as ingest() above -- a missing/unreadable key file
+            # is a config problem that may get fixed later (key shared,
+            # file added), so don't mark_replied here; leave the row
+            # pending and retry next poll instead of either crashing the
+            # whole delivery loop or discarding this reply permanently.
+            log.warning("message id=%s: can't deliver to peer %r, can't read key file %s: %s",
+                        row["id"], row["source"], peer.fernet_key_path, exc)
+            continue
         _send_reply(service, peer, key, row["reply"] or "(no reply text)")
         queue_db.mark_replied(row["id"])
         delivered += 1
