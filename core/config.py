@@ -26,6 +26,7 @@ class NodeConfig:
     capabilities: set
     tailscale_ip: str
     mcp_port: int
+    webapp_port: int
     log_server_host: str
     log_server_port: int
     gmail_account: str | None
@@ -52,6 +53,11 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         capabilities=set(raw.get("capabilities", [])),
         tailscale_ip=raw["tailscale_ip"],
         mcp_port=raw.get("mcp_port", 8765),
+        # Node companion webapp (read-only status/AAG/queue/logs view) --
+        # tailnet-bound same as mcp_port, no separate port config needed
+        # per node beyond this since nothing else on the box competes
+        # for it.
+        webapp_port=raw.get("webapp_port", 8766),
         log_server_host=raw.get("log_server_host", "127.0.0.1"),
         log_server_port=raw.get("log_server_port", 9020),
         gmail_account=raw.get("gmail_account"),

@@ -1,16 +1,26 @@
 {
   "node_name": "ted-v2",
   "projects_dir": "../ted_projects",
-  "capabilities": ["store", "internet", "python_exec", "cron", "api_creds", "github_repo"],
+  "capabilities": [
+    "store",
+    "internet",
+    "python_exec",
+    "cron",
+    "api_creds",
+    "github_repo"
+  ],
   "tailscale_ip": "100.117.156.93",
   "mcp_port": 8765,
+  "webapp_port": 8766,
   "log_server_host": "127.0.0.1",
   "log_server_port": 9020,
   "gmail_account": "tedassistent@gmail.com",
   "gmail_client_secret_path": ".gmail_client_secret.json",
   "gmail_token_path": ".gmail_token.json",
   "paul_email_ingest_query": "in:inbox",
-  "aag_authorized_approvers": ["pmalone13@gmail.com"],
+  "aag_authorized_approvers": [
+    "pmalone13@gmail.com"
+  ],
   "aag_notify_address": "pmalone13@gmail.com",
   "aag_scheduler_poll_seconds": 30
 }

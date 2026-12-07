@@ -210,6 +210,25 @@ def get_unreplied_done(channel: str) -> list[dict]:
     ]
 
 
+def list_recent(limit: int = 50) -> list[dict]:
+    """Read-only history for the node companion webapp -- most recent
+    messages first, regardless of status, with the full payload/reply
+    so a human can see what actually happened, not just the queue's own
+    bookkeeping columns."""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT id, channel, source, payload, status, reply, tag, created_at, completed_at "
+        "FROM messages ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [
+        {"id": r[0], "channel": r[1], "source": r[2], "payload": json.loads(r[3]),
+         "status": r[4], "reply": r[5], "tag": r[6], "created_at": r[7], "completed_at": r[8]}
+        for r in rows
+    ]
+
+
 def get_outage_notice() -> dict | None:
     conn = _connect()
     row = conn.execute("SELECT last_notified_at FROM outage_notice WHERE id = 1").fetchone()

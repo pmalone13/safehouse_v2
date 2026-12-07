@@ -550,6 +550,64 @@ discussion, restated here as the actual plan:
   loop itself -- this is a VIEWING convenience, not a new authoring
   path).
 
+## WEBAPP: shared shell BUILT (2026-12-07), `core/webapp.py`
+
+The shared-shell half of the plan above is done -- `core/webapp.py`,
+node-agnostic, lives in this repo (not any node's Projects repo) so
+every clone gets it for free, same as every other `core/` module.
+Deliberately scoped to Ted v2 first and built so it changes nothing on
+Bill's side: it reads only this node's own local `aag.db`/`queue.db`/
+`logs.db`, never touches bayhouse's `bird_dashboard_server.py` or any
+bayhouse file. Lives in the git-tracked, GitHub-backed `safehouse_v2`
+repo (`pmalone13/safehouse_v2`) specifically so it survives on the one
+"private repo" every node already treats as its backup, per Paul's own
+framing -- not a local-only or untracked file anywhere.
+
+- **Framework decided**: plain stdlib `http.server`
+  (`ThreadingHTTPServer` + `BaseHTTPRequestHandler`), no dependency
+  added -- matches bayhouse's own `bird_dashboard_server.py` precedent
+  and this project's "plain Python over managed platforms" philosophy.
+- **Auth decided**: tailnet-only, no login layer. Bound to
+  `config.tailscale_ip:config.webapp_port` (new config key, default
+  8766, same binding convention as `transports/mcp_server.py`'s
+  `mcp_port`) -- there is no people.db-equivalent credential store
+  anywhere in safehouse_v2 to check against, so reusing bayhouse's
+  session-cookie gate was never actually on the table once this was
+  scoped to Ted v2 specifically rather than Bill's own existing
+  dashboard.
+- **Routes, all read-only**: `GET /` (one HTML page, vanilla JS tab
+  switcher, no framework/build step) plus `GET /api/status` (node name,
+  capabilities, per-process liveness via `run_node.pids.json` +
+  `os.kill(pid, 0)` -- best-effort on Windows, reliable on Linux/ted-v2,
+  falls back to `"unknown"` rather than crashing the whole view on one
+  flaky check), `GET /api/aag` / `GET /api/aag/<name>` (entries +
+  executions, via the existing `aag_db.list_entries`/`get`/
+  `get_executions`), `GET /api/queue` (new `queue_db.list_recent()`
+  helper, added for this -- the only new data-layer function this
+  needed), `GET /api/logs` (direct read of `logs.db`, filterable by
+  `logger_name`/`level`/`since`/`limit`, mirroring bayhouse's own
+  `logs_query.py` shape).
+- **Wired into `scripts/run_node.py`** as a 7th labeled subprocess
+  (`webapp`, `-m core.webapp`) -- starts/stops with every other
+  per-node process, same convention as the other six.
+- **Verified live against the real `bill-v2-test` node**, not just
+  read-through: started standalone, confirmed all four API routes plus
+  the HTML shell returned real data (an empty AAG list, genuine queue
+  history including several real historical TEST-tagged exchanges, real
+  log rows, live per-process status), confirmed the 404 path on an
+  unknown AAG entry name, then stopped and confirmed the port was
+  clear. Same exercise still needs to happen against ted-v2 itself once
+  this commit is pulled there.
+- **Not done**: Bill's own eventual driver-plugin view (Devices/
+  Pairings/Rules/Events/People/Health/Conversations, minus birds) --
+  deliberately deferred and decoupled from this build per Paul's own
+  call ("decide this for Ted v2 without altering Bill's current
+  webapp"); that would be a separate package in Bill's own Projects
+  repo mounted onto this same shared shell, not a change to this file.
+  Also not done: any presence-gated query capability for a peer (e.g.
+  Ted) to ask Bill questions about Bill's own real project/system
+  data -- a separate, still-open design thread, not part of this build.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus
