@@ -715,3 +715,114 @@ it, fill in a real `node_config.json`/`peers.json`/Gmail OAuth
 credentials, and run it as a genuine peer ("Ted v2") next to the
 still-running legacy Ted before cutting over. Rufus, then the Pixel,
 follow after Ted v2 is proven.
+
+## STAY-ALIVE COORDINATOR, LEGACY-PROJECT MIGRATION TOOL, TWILIO SEND (2026-12-07)
+
+Three pieces, built toward the goal of ted-v2 eventually becoming
+Paul's PRIMARY text/email/Tailscale interface (with legacy Ted kept
+reachable via a tag, not retired outright) -- this is groundwork for
+that, not the cutover itself.
+
+**1. Stay-alive, multi-message coordinator -- the base is now proven,
+so the deliberate simplification from the first build is gone.**
+`core/coordinator.py` previously spawned exactly one fresh `claude -p`
+turn per message, on purpose, "until the base (queue + MCP + email) is
+proven" -- it now is (multiple real iterations, the AAG pilot, a real
+production AAG entry). Ported Ted's OWN actual production design
+(`/home/ubuntu/safehouse/coordinator.py`, redesigned there 2026-10-30),
+not bayhouse's own adaptation of it:
+- `SPAWN_TIMEOUT_SECONDS` default raised 280 -> 90000 (~25h) -- now a
+  true "something is stuck" tripwire, not a per-message ceiling, since
+  a turn is expected to legitimately run for hours.
+- New `IDLE_WINDOW_SECONDS` (1h default) / `FORCED_RESTART_SECONDS` (4h
+  default) constants -- NOT branched on by this file directly, only
+  inherited into the spawned subprocess's environment
+  (`SAFEHOUSE_IDLE_WINDOW_SECONDS`/`SAFEHOUSE_FORCED_RESTART_SECONDS`),
+  same "the turn reads these back, prose in CLAUDE.md can't drift out
+  of sync with reality" reasoning Ted's own file already uses.
+- New `SAFEHOUSE_SESSION_STARTED_AT` (a real ISO timestamp, set ONCE at
+  spawn time) -- a genuine improvement over Ted's own "the turn tracks
+  elapsed time itself" approach, matching bayhouse's own
+  `conversation_coordinator.py`'s identical improvement for the exact
+  same reason (an environment value can't drift the way a model
+  noting-and-recalling a timestamp across many messages might).
+- `spawn_claude()` still never passes `--resume` -- matches Ted's own
+  post-2026-10-30 design exactly: continuity within a busy stretch
+  comes entirely from ONE process staying alive and self-claiming, not
+  from resuming a session_id across separate spawns.
+- **New `scripts/queue_cli.py`** -- the mechanism that actually lets a
+  long-lived turn self-claim, mirroring `aag_cli.py`'s "the CLI is the
+  only sanctioned mutation path" precedent, applied to `queue.db`
+  instead of `aag.db`: `has_pending`, `claim_next --claimed-by NAME`,
+  `mark_done <id> --reply-file PATH` (reply via file, never a raw CLI
+  arg, same reasoning as `aag_cli.py draft`'s `--description-file`/
+  `--code-file`), `mark_failed <id> [--reason TEXT]`.
+- **New CLAUDE_node_template.md section, STAY-ALIVE PROTOCOL** -- the
+  actual behavior contract (when to keep watching vs. stop, how to
+  self-claim via `queue_cli.py`, one single blocking wait rather than a
+  tool-call loop) lives there, NOT hardcoded in `coordinator.py`'s own
+  prompt string -- this matches Ted's OWN stated design philosophy
+  ("what each Claude turn actually does... is NOT this file's concern
+  -- that behavior contract lives in the repo's own CLAUDE.md"), a
+  deliberate difference from bayhouse's `conversation_coordinator.py`,
+  which embeds the protocol in Python specifically because bayhouse's
+  own root CLAUDE.md is far too large to inject every cycle -- that
+  constraint doesn't apply here, so the more legacy-faithful shape was
+  used instead.
+- **Verified against bill-v2-test**: all four `queue_cli.py` commands
+  exercised against the real queue.db (enqueue -> has_pending flips
+  true -> claim_next returns the real row -> mark_done with a real
+  reply file persists correctly -> a second message -> mark_failed
+  with a reason persists correctly). Not yet verified with an actual
+  long-lived spawned turn exercising the full self-claim loop live --
+  that needs a real multi-message burst to observe, not something this
+  session manufactured.
+
+**2. `scripts/migrate_legacy_projects.py` -- ships as code, run by
+whoever owns both directories, never by this session.** This machine
+has no access to Ted's actual project-memory content to port --
+gitignored on the legacy side, the real durable copy is Google Drive,
+and that repo's own CLAUDE.md notes some of it has held genuinely
+sensitive personal detail in the past (a VIN was cited as the example
+of why `projects/` got fully gitignored 2026-09-23). Scope deliberately
+narrow: copies `<source>/<name>/CLAUDE.md` -> `<dest>/<name>/CLAUDE.md`
+per topic, `--dry-run` to preview, skips an existing destination file
+unless `--force`, never touches/deletes the source. Does NOT port the
+legacy queue/message database -- different schema, and that data is
+operational scaffolding whose real value is already captured in these
+same CLAUDE.md files. Verified against a synthetic fixture (never real
+data): dry-run reporting, default skip-existing, correct copy of a new
+topic, correct skip of a topic with no CLAUDE.md, and `--force`
+overwrite all behaved exactly as intended.
+
+**3. Twilio SEND -- `transports/twilio_client.py`, outbound only.**
+Ported near-verbatim from Ted's own `twilio_client.py` (plain
+urllib, one Basic-Auth POST to the Messages API, no SDK). New
+`core/config.py` fields `twilio_keys_path`/`twilio_config_path`
+default to `$HOME/.keys/twilioKeys`/`twilioConfig` -- Ted's own
+existing convention preserved exactly (NOT resolved relative to this
+repo, unlike the Gmail credential paths, since that's a deliberate,
+already-reviewed security posture for this specific credential, not an
+inconsistency to fix) -- an explicit `node_config.json` override still
+works. **Verified two ways without any real Twilio account**: (a)
+fails closed with a clear `TwilioError` when the credential files
+don't exist, confirmed against real missing paths; (b) the actual
+request-building logic (Basic-Auth header, form-encoded `To`/`From`/
+`Body`) verified correct by pointing a monkeypatched `API_BASE` at a
+throwaway local stand-in HTTP server and inspecting exactly what it
+received -- right URL path, right decoded API key:secret pair, right
+URL-encoded body. **Not verified against the real Twilio API** -- no
+credentials exist on this machine to do that with.
+
+**Deliberately NOT built: the Twilio INBOUND webhook.** This is the
+one piece of this whole architecture that would need to accept traffic
+from OUTSIDE the tailnet -- Ted's own legacy `twilio_webhook.py` is
+registered against `https://idealfed.com/twilio/inbound-sms`, riding
+public-domain+TLS+reverse-proxy infrastructure specific to that one AWS
+box. Porting it blind here would mean guessing at a real security-model
+decision (reuse that existing public endpoint, pointed at a new local
+port, vs. something else entirely) rather than Paul making it
+explicitly -- this is the first genuinely public-facing surface
+anywhere in safehouse_v2, a deliberate pause point, not an oversight.
+**"Ted' as primary for text" is still blocked on this one decision**,
+nothing else.

@@ -2,19 +2,40 @@
 Ported from Ted's own coordinator.py (its retry/backoff/outage logic is
 real, hard-won reliability code -- it exists because multi-day Claude
 usage-limit outages genuinely dropped messages silently before it was
-written) with one deliberate simplification for this initial version:
-**one spawn handles exactly one message**, fresh every time -- no
-long-lived stay-alive session self-claiming further messages within
-one process. Ted's production coordinator does that as a real
-optimization (lets a burst of messages share conversational context);
-it's left out here on purpose to keep this first version provable and
-simple. Revisit once the base (queue + MCP + email) is proven.
+written).
+
+**Stay-alive design, ported 2026-12-07 (the base was proven working end
+to end, per the original docstring's own "revisit once proven" note).**
+This file itself stays genuinely dumb, exactly like Ted's own: claim the
+oldest unclaimed message, spawn ONE `claude -p` turn, wait for it to
+finish, repeat -- never two running at once. What changed is that a
+single spawn is now EXPECTED to stay alive and keep self-claiming
+further messages as they arrive (via scripts/queue_cli.py's
+has_pending/claim_next/mark_done -- never raw SQL, same single-mutation-
+path precedent as scripts/aag_cli.py's relationship to aag.db) for as
+long as its own CLAUDE.md-documented stay-alive protocol says to --
+bounded by an idle window and a forced-restart ceiling, both passed into
+the spawn's own environment below rather than hardcoded in prose that
+could drift out of sync with reality. Because a turn can now legitimately
+run for hours, SPAWN_TIMEOUT_SECONDS is a true "something is stuck"
+tripwire, not a per-message ceiling.
+
+Consequence: continuity within a busy stretch comes entirely from one
+process staying alive, never from this file remembering a session_id to
+resume later -- `spawn_claude()` never passes `--resume`, same as Ted's
+own coordinator.py post-2026-10-30. Once a turn decides to stop, the next
+message -- whenever it arrives -- always starts a brand-new, empty-context
+session. What a turn actually does (when to keep watching vs. stop) is
+NOT this file's concern -- that behavior contract lives in the node's own
+CLAUDE.md (CLAUDE_node_template.md's STAY-ALIVE PROTOCOL section),
+authored separately, same split Ted's own coordinator.py describes.
 
 Why a per-message reply matters here specifically: the MCP ask() tool
 (see transports/mcp_server.py) blocks on THIS message's own queue row
 until it's done, then returns the row's `reply` field directly to the
-waiting caller -- so mark_done() here always needs real reply text,
-not just a bare "done" flag.
+waiting caller -- so mark_done() here (and in queue_cli.py, for a
+self-claimed message) always needs real reply text, not just a bare
+"done" flag.
 
 Run standalone, long-lived:
     python core/coordinator.py
@@ -64,10 +85,22 @@ CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
 PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
-# A per-message ceiling, not a stay-alive-session tripwire (unlike Ted's
-# ~25h value) -- this version spawns fresh per message, so a few minutes
-# is the right order of magnitude for a single turn.
-SPAWN_TIMEOUT_SECONDS = float(os.environ.get("SAFEHOUSE_SPAWN_TIMEOUT_SECONDS", "280"))
+# These two govern the IN-TURN stay-alive protocol documented in
+# CLAUDE_node_template.md's STAY-ALIVE PROTOCOL section, not anything
+# this file branches on directly -- defined here so there's one
+# canonical place for the numbers (matching Ted's own coordinator.py),
+# then inherited into the spawned `claude` subprocess's environment
+# (see spawn_claude() below) so the turn reads them back rather than a
+# hardcoded number in CLAUDE.md prose that could drift out of sync.
+IDLE_WINDOW_SECONDS = float(os.environ.get("SAFEHOUSE_IDLE_WINDOW_SECONDS", "3600"))  # 1 hour
+FORCED_RESTART_SECONDS = float(os.environ.get("SAFEHOUSE_FORCED_RESTART_SECONDS", "14400"))  # 4 hours
+
+# A single spawn can now legitimately stay alive for hours (see the
+# stay-alive protocol above), so this is a true "something is stuck"
+# tripwire, not a per-message ceiling -- matches Ted's own ~25h value,
+# set comfortably above the worst case (idle window + forced-restart
+# ceiling, plus real working time).
+SPAWN_TIMEOUT_SECONDS = float(os.environ.get("SAFEHOUSE_SPAWN_TIMEOUT_SECONDS", "90000"))  # ~25h
 STALE_CLAIM_SECONDS = SPAWN_TIMEOUT_SECONDS + 300
 
 MAX_RETRIES_OTHER = int(os.environ.get("SAFEHOUSE_MAX_RETRIES_OTHER", "5"))
@@ -199,7 +232,10 @@ def build_prompt(msg: dict, node_name: str) -> str:
         f"Message:\n{payload.get('text', '')}\n\n"
         f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
         "Read the root CLAUDE.md in this directory first to orient "
-        "yourself, then handle this message and produce a direct reply."
+        "yourself, then handle this message and produce a direct reply. "
+        "After that, see CLAUDE.md's STAY-ALIVE PROTOCOL section for "
+        "whether to keep watching for further messages before this turn "
+        "actually ends."
     )
 
 
@@ -228,10 +264,27 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
     # spawned turn's environment so its prompt (CLAUDE_node_template.md's
-    # AAG section) can reliably reference scripts/aag_cli.py regardless
-    # of what each node happens to name its sibling Projects directory
-    # (bill-v2-test uses "projects", Ted uses "ted_projects", etc.).
-    env = {**os.environ, "SAFEHOUSE_V2_ROOT": str(Path(__file__).resolve().parent.parent)}
+    # AAG and STAY-ALIVE PROTOCOL sections) can reliably reference
+    # scripts/aag_cli.py / scripts/queue_cli.py regardless of what each
+    # node happens to name its sibling Projects directory (bill-v2-test
+    # uses "projects", Ted uses "ted_projects", etc.).
+    #
+    # SAFEHOUSE_IDLE_WINDOW_SECONDS / SAFEHOUSE_FORCED_RESTART_SECONDS:
+    # the two numbers governing the stay-alive protocol, read back by
+    # the turn itself rather than trusting a hardcoded value in prose.
+    #
+    # SAFEHOUSE_SESSION_STARTED_AT: a real wall-clock timestamp set ONCE
+    # here at spawn time -- a deliberate improvement over Ted's own "the
+    # turn tracks elapsed time itself" approach, since a value passed via
+    # the environment can't drift the way a model noting-and-recalling a
+    # timestamp across many self-claimed messages might.
+    env = {
+        **os.environ,
+        "SAFEHOUSE_V2_ROOT": str(Path(__file__).resolve().parent.parent),
+        "SAFEHOUSE_IDLE_WINDOW_SECONDS": str(IDLE_WINDOW_SECONDS),
+        "SAFEHOUSE_FORCED_RESTART_SECONDS": str(FORCED_RESTART_SECONDS),
+        "SAFEHOUSE_SESSION_STARTED_AT": _now().isoformat(),
+    }
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)

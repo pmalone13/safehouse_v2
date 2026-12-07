@@ -37,6 +37,8 @@ class NodeConfig:
     aag_authorized_approvers: set
     aag_notify_address: str | None
     aag_scheduler_poll_seconds: int
+    twilio_keys_path: Path | None
+    twilio_config_path: Path | None
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -89,6 +91,22 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         aag_authorized_approvers=set(raw.get("aag_authorized_approvers", [])),
         aag_notify_address=raw.get("aag_notify_address"),
         aag_scheduler_poll_seconds=raw.get("aag_scheduler_poll_seconds", 30),
+        # Twilio send credentials -- unlike gmail_*_path above, these
+        # default to $HOME/.keys/..., NOT a repo-relative path. Matches
+        # legacy Ted's own twilio_client.py convention exactly (never
+        # even in the repo's sibling tree, only under the account's own
+        # home directory) -- deliberately NOT changed here, since that's
+        # a real, already-reviewed security posture for this specific
+        # credential, not an arbitrary inconsistency to "fix." An
+        # explicit path in node_config.json still overrides it.
+        twilio_keys_path=(
+            Path(raw["twilio_keys_path"]) if raw.get("twilio_keys_path")
+            else Path.home() / ".keys" / "twilioKeys"
+        ),
+        twilio_config_path=(
+            Path(raw["twilio_config_path"]) if raw.get("twilio_config_path")
+            else Path.home() / ".keys" / "twilioConfig"
+        ),
     )
 
 
