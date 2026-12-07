@@ -608,6 +608,61 @@ framing -- not a local-only or untracked file anywhere.
   Ted) to ask Bill questions about Bill's own real project/system
   data -- a separate, still-open design thread, not part of this build.
 
+## WEBAPP: paging/search, viewport, telemetry ingest (2026-12-07)
+
+Three follow-ups built on top of the initial deploy Ted already
+pulled/verified on ted-v2. The first two (paging/search, viewport)
+were pushed and a pull/verify request sent to Ted the same session --
+not yet confirmed back as of this entry. Telemetry ingest (below) was
+added after that, on top of the same local working copy, before
+waiting on that confirmation -- all verified locally against
+bill-v2-test regardless, same as every prior commit in this thread:
+
+- **Paging + search, the two "long list" views.** Paul tried the
+  shared shell live and needed more than a flat recent-N once there
+  was real history -- `queue_db.list_recent(limit, offset, search)` +
+  new `count_recent(search)`, and the equivalent `offset`/`q`/count
+  shape in `_query_logs()`/`_count_logs()`. `/api/queue` and
+  `/api/logs` now return `{items, total, limit, offset}` instead of a
+  bare list -- a breaking response-shape change, flagged to Ted as
+  such. HTML gained a search box + prev/next per section, debounced,
+  with prev/next disabled state driven off the real `total` the API
+  returns (never guessed client-side). AAG stayed unpaged -- not a
+  "long list" in practice at pilot scale.
+- **Viewport meta tag** added per the earlier Android-feasibility
+  fork's finding -- without it a phone WebView renders this page
+  desktop-width. Trivial, done while already in the file.
+- **Telemetry ingest -- new `POST /api/telemetry/<source_type>`.**
+  The third of the phone app's three planned modes (chat via MCP,
+  webapp-view via WebView, telemetry) is a data PUSH to a server on a
+  node (e.g. Ted'), one call per entry (a location fix, a transcribed
+  utterance), body `{"text": "..."}`. Deliberately reuses the existing
+  per-node logging pipeline rather than inventing a second storage
+  mechanism: each source type gets its own `telemetry.<source_type>`
+  logger (`core.logging_setup.get_logger`), landing in this node's own
+  `logs.db` exactly like any other process's log output -- so `GET
+  /api/logs?logger_name=telemetry.location` (with the paging/search
+  just built) IS the reader, no new viewer needed. Added a
+  `logger_name` filter box to the Logs tab's UI for this, alongside
+  the existing text search. `source_type` is regex-validated
+  (`[a-zA-Z0-9_-]{1,64}`) before touching a logger name; a non-string
+  or empty `text` field is rejected with a 400, same as a malformed
+  `source_type`. This resolves the "safeutil ownership" question from
+  a different angle than expected -- it's not about which node's email
+  pipeline processes a status email, it's a direct push bypassing
+  email entirely once the phone app exists.
+- **Verified live against bill-v2-test** (with `logging_server.py`
+  also running, since telemetry entries ship over the same
+  SocketHandler path every process here already uses and are silently
+  dropped if nothing's listening): successful pushes to
+  `telemetry.location` and `telemetry.words` each landed as their own
+  distinct, independently-filterable log; a path outside
+  `/api/telemetry/` still 404s; a bad `source_type` and a missing/
+  non-string `text` field both 400 instead of writing garbage into a
+  logger name or crashing. Not yet pushed from a real phone -- that's
+  the Android app itself, still unbuilt; this is the receiving half
+  only.
+
 ## STATUS as of first build (2026-12-04)
 
 Built: everything in `core/` and `transports/` above, plus

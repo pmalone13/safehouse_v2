@@ -23,6 +23,7 @@ a login system nothing else here has.
 """
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,6 +86,25 @@ def _count_logs(logger_name: str | None, level: str | None, since: str | None, q
     n = conn.execute(f"SELECT COUNT(*) FROM log_entries {where}", params).fetchone()[0]
     conn.close()
     return n
+
+
+_SOURCE_TYPE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_telemetry_loggers: dict[str, "logging.Logger"] = {}
+
+
+def _telemetry_logger(source_type: str):
+    """One logger per telemetry source type (e.g. "location", "words"),
+    cached so repeated pushes don't re-add a SocketHandler each time --
+    get_logger() already guards against that itself (checks
+    logger.handlers before adding one), but caching here avoids the
+    repeated dict/attribute lookups on a per-push hot path. Logged under
+    a "telemetry.<type>" name so it's a distinct, filterable slice of
+    this node's own logs.db -- the SAME viewer (GET /api/logs, with the
+    paging/search just added) is how a human reads this back, no new UI
+    needed."""
+    if source_type not in _telemetry_loggers:
+        _telemetry_loggers[source_type] = get_logger(f"telemetry.{source_type}")
+    return _telemetry_loggers[source_type]
 
 
 def _process_health() -> dict:
@@ -166,6 +186,7 @@ section.active {{ display: block; }}
   <h2>Logs</h2>
   <div class="toolbar">
     <input type="search" id="logs-q" placeholder="search message text...">
+    <input type="text" id="logs-logger" placeholder="logger name, e.g. telemetry.location" style="max-width: 14rem;">
     <button id="logs-prev">&laquo; prev</button>
     <span class="pageinfo" id="logs-pageinfo"></span>
     <button id="logs-next">next &raquo;</button>
@@ -196,8 +217,9 @@ fetch("/api/aag").then(r => r.json()).then(rows => {{
 // request, and disables prev/next at the ends of the result set based
 // on the real "total" the API returns -- never guessed client-side.
 function makePager(opts) {{
-  const state = {{ offset: 0, limit: opts.limit, q: "" }};
+  const state = {{ offset: 0, limit: opts.limit, q: "", logger_name: "" }};
   const qInput = document.getElementById(opts.qId);
+  const loggerInput = opts.loggerId ? document.getElementById(opts.loggerId) : null;
   const prevBtn = document.getElementById(opts.prevId);
   const nextBtn = document.getElementById(opts.nextId);
   const pageInfo = document.getElementById(opts.pageInfoId);
@@ -207,6 +229,7 @@ function makePager(opts) {{
   function load() {{
     const params = new URLSearchParams({{ limit: state.limit, offset: state.offset }});
     if (state.q) params.set("q", state.q);
+    if (state.logger_name) params.set("logger_name", state.logger_name);
     fetch(opts.apiPath + "?" + params.toString()).then(r => r.json()).then(d => {{
       tbody.innerHTML = opts.renderHeader + d.items.map(opts.renderRow).join("");
       const shownFrom = d.total === 0 ? 0 : state.offset + 1;
@@ -220,6 +243,12 @@ function makePager(opts) {{
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {{ state.q = qInput.value; state.offset = 0; load(); }}, 300);
   }});
+  if (loggerInput) {{
+    loggerInput.addEventListener("input", () => {{
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {{ state.logger_name = loggerInput.value; state.offset = 0; load(); }}, 300);
+    }});
+  }}
   prevBtn.addEventListener("click", () => {{ state.offset = Math.max(0, state.offset - state.limit); load(); }});
   nextBtn.addEventListener("click", () => {{ state.offset += state.limit; load(); }});
   load();
@@ -233,7 +262,7 @@ makePager({{
 }});
 
 makePager({{
-  apiPath: "/api/logs", qId: "logs-q", prevId: "logs-prev", nextId: "logs-next",
+  apiPath: "/api/logs", qId: "logs-q", loggerId: "logs-logger", prevId: "logs-prev", nextId: "logs-next",
   pageInfoId: "logs-pageinfo", tableId: "#logs-out", limit: 100,
   renderHeader: "<tr><th>time</th><th>level</th><th>logger</th><th>message</th></tr>",
   renderRow: l => `<tr><td>${{l.created_at}}</td><td>${{l.level}}</td><td>${{l.logger_name}}</td><td>${{l.text}}</td></tr>`,
@@ -307,6 +336,46 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         except Exception:
             log.exception("webapp request failed: %s", self.path)
+            self.send_response(500)
+            self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802 -- stdlib-mandated method name
+        """Telemetry ingest -- the "data push to a server on a node"
+        piece of the phone app's three modes (chat/webapp-view/telemetry).
+        POST /api/telemetry/<source_type> with a JSON body {"text": "..."}
+        -- one call per telemetry entry (a location fix, a transcribed
+        utterance, etc.), written straight into THIS node's own logs.db
+        under a distinct "telemetry.<source_type>" logger name, same
+        SocketHandler-to-logging_server.py path every other process in
+        this repo already uses. Deliberately NOT a new storage mechanism
+        -- reuses the exact pipe/viewer (GET /api/logs, with the
+        paging/search already built) rather than inventing a second one.
+        """
+        parsed = urlparse(self.path)
+        try:
+            if not parsed.path.startswith("/api/telemetry/"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            source_type = parsed.path.removeprefix("/api/telemetry/")
+            if not _SOURCE_TYPE_RE.match(source_type):
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error": "source_type must match [a-zA-Z0-9_-]{1,64}"}')
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length) if length else b"{}"
+            body = json.loads(raw.decode("utf-8") or "{}")
+            text = body.get("text")
+            if not text or not isinstance(text, str):
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error": "body must be JSON with a non-empty string \\"text\\" field"}')
+                return
+            _telemetry_logger(source_type).info(text)
+            self._json({"ok": True, "source_type": source_type})
+        except Exception:
+            log.exception("telemetry ingest failed: %s", self.path)
             self.send_response(500)
             self.end_headers()
 
