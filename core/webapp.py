@@ -41,10 +41,10 @@ LOGS_DB_PATH = REPO_ROOT / "logs.db"
 PIDFILE_PATH = REPO_ROOT / "run_node.pids.json"
 
 
-def _query_logs(logger_name: str | None, level: str | None, since: str | None, limit: int) -> list[dict]:
-    if not LOGS_DB_PATH.exists():
-        return []
-    conn = sqlite3.connect(LOGS_DB_PATH)
+def _logs_where(logger_name: str | None, level: str | None, since: str | None, q: str | None) -> tuple[str, list]:
+    """Shared WHERE-fragment builder for _query_logs()/_count_logs() --
+    same drift-avoidance reasoning as queue_db's own _search_clause():
+    a paged result and its total count must filter identically."""
     clauses, params = [], []
     if logger_name:
         clauses.append("logger_name LIKE ?")
@@ -55,14 +55,36 @@ def _query_logs(logger_name: str | None, level: str | None, since: str | None, l
     if since:
         clauses.append("created_at >= ?")
         params.append(since)
+    if q:
+        clauses.append("text LIKE ?")
+        params.append(f"%{q}%")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, params
+
+
+def _query_logs(logger_name: str | None, level: str | None, since: str | None,
+                 q: str | None, limit: int, offset: int) -> list[dict]:
+    if not LOGS_DB_PATH.exists():
+        return []
+    conn = sqlite3.connect(LOGS_DB_PATH)
+    where, params = _logs_where(logger_name, level, since, q)
     rows = conn.execute(
         f"SELECT logger_name, level, text, created_at FROM log_entries {where} "
-        f"ORDER BY id DESC LIMIT ?",
-        (*params, limit),
+        f"ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
     ).fetchall()
     conn.close()
     return [{"logger_name": r[0], "level": r[1], "text": r[2], "created_at": r[3]} for r in rows]
+
+
+def _count_logs(logger_name: str | None, level: str | None, since: str | None, q: str | None) -> int:
+    if not LOGS_DB_PATH.exists():
+        return 0
+    conn = sqlite3.connect(LOGS_DB_PATH)
+    where, params = _logs_where(logger_name, level, since, q)
+    n = conn.execute(f"SELECT COUNT(*) FROM log_entries {where}", params).fetchone()[0]
+    conn.close()
+    return n
 
 
 def _process_health() -> dict:
@@ -99,7 +121,9 @@ def _status_payload(config) -> dict:
 
 
 _PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>{node_name} -- node companion</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{node_name} -- node companion</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 2rem; max-width: 1000px; }}
 h1 {{ margin-bottom: 0.2rem; }}
@@ -111,6 +135,11 @@ td, th {{ border-bottom: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: lef
 pre {{ white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; }}
 section {{ display: none; }}
 section.active {{ display: block; }}
+.toolbar {{ display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }}
+.toolbar input[type=search] {{ flex: 1; padding: 0.3rem 0.5rem; }}
+.toolbar button {{ padding: 0.3rem 0.8rem; cursor: pointer; }}
+.toolbar button:disabled {{ cursor: default; opacity: 0.5; }}
+.pageinfo {{ color: #666; font-size: 0.85rem; white-space: nowrap; }}
 </style></head>
 <body>
 <h1>{node_name}</h1>
@@ -123,8 +152,26 @@ section.active {{ display: block; }}
 </nav>
 <section id="status" class="active"><h2>Status</h2><pre id="status-out">loading...</pre></section>
 <section id="aag"><h2>AAG entries</h2><table id="aag-out"><tbody></tbody></table></section>
-<section id="queue"><h2>Recent queue messages</h2><table id="queue-out"><tbody></tbody></table></section>
-<section id="logs"><h2>Recent logs</h2><table id="logs-out"><tbody></tbody></table></section>
+<section id="queue">
+  <h2>Queue messages</h2>
+  <div class="toolbar">
+    <input type="search" id="queue-q" placeholder="search channel/source/payload/reply/tag...">
+    <button id="queue-prev">&laquo; prev</button>
+    <span class="pageinfo" id="queue-pageinfo"></span>
+    <button id="queue-next">next &raquo;</button>
+  </div>
+  <table id="queue-out"><tbody></tbody></table>
+</section>
+<section id="logs">
+  <h2>Logs</h2>
+  <div class="toolbar">
+    <input type="search" id="logs-q" placeholder="search message text...">
+    <button id="logs-prev">&laquo; prev</button>
+    <span class="pageinfo" id="logs-pageinfo"></span>
+    <button id="logs-next">next &raquo;</button>
+  </div>
+  <table id="logs-out"><tbody></tbody></table>
+</section>
 <script>
 document.querySelectorAll("nav button").forEach(btn => {{
   btn.addEventListener("click", () => {{
@@ -134,6 +181,7 @@ document.querySelectorAll("nav button").forEach(btn => {{
     document.getElementById(btn.dataset.section).classList.add("active");
   }});
 }});
+
 fetch("/api/status").then(r => r.json()).then(d => {{
   document.getElementById("status-out").textContent = JSON.stringify(d, null, 2);
 }});
@@ -142,15 +190,53 @@ fetch("/api/aag").then(r => r.json()).then(rows => {{
   tbody.innerHTML = "<tr><th>name</th><th>status</th><th>trigger</th></tr>" +
     rows.map(e => `<tr><td>${{e.name}}</td><td>${{e.verification_status}}</td><td>${{e.trigger_type || ""}}</td></tr>`).join("");
 }});
-fetch("/api/queue").then(r => r.json()).then(rows => {{
-  const tbody = document.querySelector("#queue-out tbody");
-  tbody.innerHTML = "<tr><th>id</th><th>channel</th><th>source</th><th>status</th><th>created</th></tr>" +
-    rows.map(m => `<tr><td>${{m.id}}</td><td>${{m.channel}}</td><td>${{m.source}}</td><td>${{m.status}}</td><td>${{m.created_at || ""}}</td></tr>`).join("");
+
+// Shared paging helper for the two "long list" sections (queue, logs).
+// Debounces the search box (300ms) so every keystroke doesn't fire a
+// request, and disables prev/next at the ends of the result set based
+// on the real "total" the API returns -- never guessed client-side.
+function makePager(opts) {{
+  const state = {{ offset: 0, limit: opts.limit, q: "" }};
+  const qInput = document.getElementById(opts.qId);
+  const prevBtn = document.getElementById(opts.prevId);
+  const nextBtn = document.getElementById(opts.nextId);
+  const pageInfo = document.getElementById(opts.pageInfoId);
+  const tbody = document.querySelector(opts.tableId + " tbody");
+  let debounceTimer = null;
+
+  function load() {{
+    const params = new URLSearchParams({{ limit: state.limit, offset: state.offset }});
+    if (state.q) params.set("q", state.q);
+    fetch(opts.apiPath + "?" + params.toString()).then(r => r.json()).then(d => {{
+      tbody.innerHTML = opts.renderHeader + d.items.map(opts.renderRow).join("");
+      const shownFrom = d.total === 0 ? 0 : state.offset + 1;
+      const shownTo = Math.min(state.offset + d.items.length, d.total);
+      pageInfo.textContent = `${{shownFrom}}-${{shownTo}} of ${{d.total}}`;
+      prevBtn.disabled = state.offset <= 0;
+      nextBtn.disabled = state.offset + state.limit >= d.total;
+    }});
+  }}
+  qInput.addEventListener("input", () => {{
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {{ state.q = qInput.value; state.offset = 0; load(); }}, 300);
+  }});
+  prevBtn.addEventListener("click", () => {{ state.offset = Math.max(0, state.offset - state.limit); load(); }});
+  nextBtn.addEventListener("click", () => {{ state.offset += state.limit; load(); }});
+  load();
+}}
+
+makePager({{
+  apiPath: "/api/queue", qId: "queue-q", prevId: "queue-prev", nextId: "queue-next",
+  pageInfoId: "queue-pageinfo", tableId: "#queue-out", limit: 50,
+  renderHeader: "<tr><th>id</th><th>channel</th><th>source</th><th>status</th><th>created</th></tr>",
+  renderRow: m => `<tr><td>${{m.id}}</td><td>${{m.channel}}</td><td>${{m.source}}</td><td>${{m.status}}</td><td>${{m.created_at || ""}}</td></tr>`,
 }});
-fetch("/api/logs").then(r => r.json()).then(rows => {{
-  const tbody = document.querySelector("#logs-out tbody");
-  tbody.innerHTML = "<tr><th>time</th><th>level</th><th>logger</th><th>message</th></tr>" +
-    rows.map(l => `<tr><td>${{l.created_at}}</td><td>${{l.level}}</td><td>${{l.logger_name}}</td><td>${{l.text}}</td></tr>`).join("");
+
+makePager({{
+  apiPath: "/api/logs", qId: "logs-q", prevId: "logs-prev", nextId: "logs-next",
+  pageInfoId: "logs-pageinfo", tableId: "#logs-out", limit: 100,
+  renderHeader: "<tr><th>time</th><th>level</th><th>logger</th><th>message</th></tr>",
+  renderRow: l => `<tr><td>${{l.created_at}}</td><td>${{l.level}}</td><td>${{l.logger_name}}</td><td>${{l.text}}</td></tr>`,
 }});
 </script>
 </body></html>
@@ -197,14 +283,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(entry)
             elif parsed.path == "/api/queue":
                 limit = int(qs.get("limit", ["50"])[0])
-                self._json(queue_db.list_recent(limit))
+                offset = int(qs.get("offset", ["0"])[0])
+                search = qs.get("q", [None])[0]
+                self._json({
+                    "items": queue_db.list_recent(limit, offset, search),
+                    "total": queue_db.count_recent(search),
+                    "limit": limit, "offset": offset,
+                })
             elif parsed.path == "/api/logs":
-                self._json(_query_logs(
-                    qs.get("logger_name", [None])[0],
-                    qs.get("level", [None])[0],
-                    qs.get("since", [None])[0],
-                    int(qs.get("limit", ["100"])[0]),
-                ))
+                logger_name = qs.get("logger_name", [None])[0]
+                level = qs.get("level", [None])[0]
+                since = qs.get("since", [None])[0]
+                q = qs.get("q", [None])[0]
+                limit = int(qs.get("limit", ["100"])[0])
+                offset = int(qs.get("offset", ["0"])[0])
+                self._json({
+                    "items": _query_logs(logger_name, level, since, q, limit, offset),
+                    "total": _count_logs(logger_name, level, since, q),
+                    "limit": limit, "offset": offset,
+                })
             else:
                 self.send_response(404)
                 self.end_headers()

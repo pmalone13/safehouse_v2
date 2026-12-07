@@ -210,16 +210,33 @@ def get_unreplied_done(channel: str) -> list[dict]:
     ]
 
 
-def list_recent(limit: int = 50) -> list[dict]:
-    """Read-only history for the node companion webapp -- most recent
-    messages first, regardless of status, with the full payload/reply
-    so a human can see what actually happened, not just the queue's own
-    bookkeeping columns."""
+def _search_clause(search: str | None) -> tuple[str, tuple]:
+    """Shared WHERE-fragment builder for list_recent()/count_recent() so
+    the two can never drift out of sync with each other -- a search
+    needs the same total count a paged result is counted against, or
+    "page 2 of 3" would lie. Plain substring LIKE across every
+    human-visible column (source/payload/reply/tag), not FTS -- fine at
+    household/pilot scale, revisit only if this ever gets slow."""
+    if not search:
+        return "", ()
+    like = f"%{search}%"
+    return (
+        "WHERE (source LIKE ? OR payload LIKE ? OR reply LIKE ? OR tag LIKE ? OR channel LIKE ?)",
+        (like, like, like, like, like),
+    )
+
+
+def list_recent(limit: int = 50, offset: int = 0, search: str | None = None) -> list[dict]:
+    """Read-only, paged history for the node companion webapp -- most
+    recent messages first, regardless of status, with the full
+    payload/reply so a human can see what actually happened, not just
+    the queue's own bookkeeping columns."""
     conn = _connect()
+    where, params = _search_clause(search)
     rows = conn.execute(
-        "SELECT id, channel, source, payload, status, reply, tag, created_at, completed_at "
-        "FROM messages ORDER BY id DESC LIMIT ?",
-        (limit,),
+        f"SELECT id, channel, source, payload, status, reply, tag, created_at, completed_at "
+        f"FROM messages {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
     ).fetchall()
     conn.close()
     return [
@@ -227,6 +244,18 @@ def list_recent(limit: int = 50) -> list[dict]:
          "status": r[4], "reply": r[5], "tag": r[6], "created_at": r[7], "completed_at": r[8]}
         for r in rows
     ]
+
+
+def count_recent(search: str | None = None) -> int:
+    """Total row count matching the same filter list_recent() would
+    use -- the page-count half of paging, kept as its own query rather
+    than len(list_recent(limit=None)) so a huge table is never pulled
+    into memory just to count it."""
+    conn = _connect()
+    where, params = _search_clause(search)
+    n = conn.execute(f"SELECT COUNT(*) FROM messages {where}", params).fetchone()[0]
+    conn.close()
+    return n
 
 
 def get_outage_notice() -> dict | None:
