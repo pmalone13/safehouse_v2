@@ -39,6 +39,8 @@ class NodeConfig:
     aag_scheduler_poll_seconds: int
     twilio_keys_path: Path | None
     twilio_config_path: Path | None
+    legacy_queue_db_path: Path | None
+    email_routing_mode_path: Path
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -106,6 +108,22 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         twilio_config_path=(
             Path(raw["twilio_config_path"]) if raw.get("twilio_config_path")
             else Path.home() / ".keys" / "twilioConfig"
+        ),
+        # Both None/absent = this node isn't relaying to a legacy
+        # transactor at all (core/legacy_relay.py's caller must check
+        # for None and skip relay logic entirely, same "feature absent
+        # until configured" posture as the Gmail/Twilio fields above).
+        # Absolute path, NOT resolved relative to REPO_ROOT -- this
+        # points at a DIFFERENT repo's own queue.db on the same machine.
+        legacy_queue_db_path=(
+            Path(raw["legacy_queue_db_path"]) if raw.get("legacy_queue_db_path") else None
+        ),
+        # Read fresh on every poll by core.legacy_relay.email_routing_mode()
+        # -- never cached here or anywhere else, so Paul can flip modes
+        # with a single SSH'd `echo`, no restart, no deploy.
+        email_routing_mode_path=(
+            Path(raw["email_routing_mode_path"]) if raw.get("email_routing_mode_path")
+            else REPO_ROOT / ".email_routing_mode"
         ),
     )
 

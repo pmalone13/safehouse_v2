@@ -18,6 +18,7 @@
   "gmail_client_secret_path": ".gmail_client_secret.json",
   "gmail_token_path": ".gmail_token.json",
   "paul_email_ingest_query": "in:inbox",
+  "legacy_queue_db_path": "/home/ubuntu/safehouse/queue.db",
   "aag_authorized_approvers": [
     "pmalone13@gmail.com"
   ],

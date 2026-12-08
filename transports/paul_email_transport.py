@@ -24,7 +24,7 @@ own readable inbox, not an encrypted peer channel).
 import os
 import time
 
-from core import queue_db
+from core import legacy_relay, legacy_tag, queue_db
 from core.logging_setup import get_logger
 from core.test_tag import detect
 from transports import google_client
@@ -39,7 +39,7 @@ _seen_ids: set[str] = set()
 _seeded = False
 
 
-def ingest(service, query: str = "in:inbox") -> int:
+def ingest(service, config, query: str = "in:inbox") -> int:
     """Returns the number of messages enqueued. First call seeds the
     baseline only (same convention as every other detector in this
     lineage) -- nothing already sitting in the inbox when this process
@@ -70,6 +70,29 @@ def ingest(service, query: str = "in:inbox") -> int:
     enqueued = 0
     for message_id in reversed(new_ids):  # oldest-of-the-new first
         detail = google_client.get_message_detail(service, message_id)
+
+        # LEGACY relay check -- added 2026-12-07, Ted' as the new sole
+        # poller/primary. Runs BEFORE the TEST<TAG> handling below and
+        # is a completely separate decision: if this node is configured
+        # to relay at all (legacy_queue_db_path set) and either the
+        # routing mode is 'legacy_only' (Paul's rollback switch, ignores
+        # tags entirely) or this specific message is LEGACY-tagged, the
+        # message goes straight to the legacy transactor's own queue.db
+        # instead of ever being enqueued here. No code deploy needed to
+        # flip modes -- email_routing_mode() reads its file fresh every
+        # single call, never cached.
+        if config.legacy_queue_db_path is not None:
+            mode = legacy_relay.email_routing_mode(config.email_routing_mode_path)
+            is_legacy, remaining_body = legacy_tag.detect(detail["body_text"], detail.get("delivered_to"))
+            if mode == "legacy_only" or is_legacy:
+                legacy_relay.relay_to_legacy(
+                    config.legacy_queue_db_path, detail["sender"], detail["subject"], remaining_body,
+                )
+                _seen_ids.add(message_id)
+                log.info("relayed to legacy [mode=%s legacy_tag=%s] email from=%r message_id=%s",
+                          mode, is_legacy, detail["sender"], message_id)
+                enqueued += 1
+                continue
 
         # Real bug, found 2026-12-05 testing against a live message: the
         # TEST<TAG> body-prefix check must run against the RAW body text,
@@ -129,8 +152,8 @@ def deliver_pending_replies(service) -> int:
     return delivered
 
 
-def poll_once(service, query: str = "in:inbox") -> tuple[int, int]:
-    return ingest(service, query=query), deliver_pending_replies(service)
+def poll_once(service, config, query: str = "in:inbox") -> tuple[int, int]:
+    return ingest(service, config, query=query), deliver_pending_replies(service)
 
 
 def main() -> None:
@@ -155,7 +178,7 @@ def main() -> None:
                 n_in = 0
                 n_out = deliver_pending_replies(service)
             else:
-                n_in, n_out = poll_once(service, query=config.paul_email_ingest_query)
+                n_in, n_out = poll_once(service, config, query=config.paul_email_ingest_query)
             if n_in or n_out:
                 log.info("ingested %s, delivered %s", n_in, n_out)
         except Exception as exc:

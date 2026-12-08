@@ -826,3 +826,100 @@ explicitly -- this is the first genuinely public-facing surface
 anywhere in safehouse_v2, a deliberate pause point, not an oversight.
 **"Ted' as primary for text" is still blocked on this one decision**,
 nothing else.
+
+## EMAIL ROUTING SWITCH: Ted' <-> legacy Ted, CORRECTING THE EARLIER DIRECTION (2026-12-07)
+
+**A real correction, caught by Paul directly, not found internally.**
+Right after Ted's message describing the email-routing-switch ask, a
+spec was sent back assuming legacy Ted stays the sole Gmail poller and
+hands mail DOWN to Ted' (the same shape the existing TEST-tag
+stub_handoff mechanism already uses). Paul then asked directly whether
+that's actually what he'd asked for -- it wasn't. The real direction is
+the OPPOSITE: **Ted' becomes the sole poller/front door**, and relays
+ONE message at a time UP to legacy Ted on a LEGACY tag (or everything,
+in the rollback mode). That earlier spec was sent to Ted but is now
+superseded by what's actually built below -- flagged to Ted as a
+correction, not silently dropped.
+
+**Built, this time as real code (not just a spec), since the direction
+flip puts the new logic entirely on THIS side:**
+
+- **`core/legacy_tag.py`** -- LEGACY-tag detection, same two-convention
+  shape as `core/test_tag.py` (body-prefix, Gmail plus-address) but
+  deliberately a SEPARATE module, not folded into TEST<TAG>'s grammar.
+  Reason: a TEST<TAG> match gets an automatic `[TEST:tag] ` reply
+  prefix (`core/coordinator.py`'s `process_one()`) -- correct for a
+  controlled test, wrong for LEGACY, since a LEGACY-tagged message is a
+  real message Paul wants answered by the legacy transactor, not
+  something that should look like a test artifact in his real history.
+- **`core/legacy_relay.py`** -- the reverse of bayhouse's own
+  `stub_handoff.py` (which hands production mail DOWN into a stub's
+  queue; this hands Ted''s mail UP into legacy's queue). Two pieces:
+  `email_routing_mode(path)` reads a plain local file FRESH on every
+  single call, never cached -- the whole point being Paul can flip it
+  via one SSH'd `echo`, no restart, no deploy, mid-conversation if
+  needed. **Fails closed to `legacy_only`** on anything other than
+  exactly `new_primary` or `legacy_only` in that file (missing,
+  unreadable, empty, garbage -- all fail closed) -- a deployment glitch
+  must never silently leave live traffic routing to the newer, less-
+  proven path. `relay_to_legacy(path, source, subject, body_text)` is a
+  raw sqlite INSERT matching legacy Ted's OWN `queue_db.py` schema
+  exactly (`channel, source, body, received_at` -- confirmed by direct
+  inspection of that file, not guessed), deliberately not importing
+  legacy's module (separate repo/venv on the same box). A relayed row
+  lands in legacy's queue.db as `status='unclaimed'` and is picked up
+  by legacy's OWN already-running `coordinator.py` completely
+  unmodified -- legacy needs ZERO new code to receive this, only to
+  stop its own Gmail polling (an operational action -- stop the
+  `safehouse-email-monitor.service` systemd unit -- not a code change).
+- **`transports/paul_email_transport.py`'s `ingest()`** -- new routing
+  check runs BEFORE the existing TEST<TAG> handling (a separate,
+  independent decision): if this node has `legacy_queue_db_path`
+  configured at all, and either the routing mode is `legacy_only` or
+  this specific message is LEGACY-tagged, relay and skip -- the
+  message never touches this node's own queue_db. Otherwise, completely
+  unchanged existing behavior (TEST<TAG> handling, local enqueue).
+  `legacy_only` mode bypasses EVERY other tag check, including
+  TEST<TAG> -- deliberate, simple, predictable during an actual
+  "something's wrong" rollback rather than something a test tag could
+  interfere with.
+- New `core/config.py` fields: `legacy_queue_db_path` (absolute path to
+  legacy's queue.db, NOT resolved relative to this repo since it's a
+  different repo entirely -- `None` means this feature is off,
+  unconditionally, regardless of mode file contents) and
+  `email_routing_mode_path` (defaults to `.email_routing_mode` at this
+  repo's own root, gitignored by the existing default-deny rule, no
+  new unignore needed).
+
+**Known, accepted gap, flagged not silently handled**: legacy Ted's
+own `email_monitor.py` transcribes audio attachments
+(`voice_transcribe.py`) before enqueueing; `legacy_relay.py` does not --
+Ted' has no equivalent transcription step. A relayed message with a
+voice attachment arrives at legacy Ted as text-only, missing the voice
+content. Not built here; revisit if it actually comes up.
+
+**Verified, all without a real Gmail inbox or legacy's actual queue.db**:
+`legacy_tag.detect()` against all four cases (prefix match
+case-insensitive, plus-address match, no match, and confirmed NO
+collision with a real `TESTABC`-style body); `email_routing_mode()`
+fails closed on a missing file, on garbage content, and correctly
+returns each real value, including with a trailing newline;
+`relay_to_legacy()` writes rows matching legacy's exact schema,
+confirmed by direct inspection of the resulting sqlite file.
+**Full `ingest()` branching verified end-to-end** with Gmail mocked
+out entirely (synthetic message details fed directly in): a mixed
+batch correctly split a LEGACY-tagged message into a synthetic legacy
+queue.db (prefix correctly stripped from the relayed body) while a
+normal message landed in this node's own queue.db unchanged; a second
+run in `legacy_only` mode routed every message to legacy regardless of
+tag, including one with a `TESTABC`-looking body (confirming the
+"ignores tags entirely" rollback behavior). Real test rows accidentally
+written into `bill-v2-test`'s actual `queue.db` during this verification
+were found and deleted afterward -- not left sitting as clutter.
+
+**Not yet verified**: against a real Gmail inbox, or against legacy
+Ted's actual live `queue.db`/`coordinator.py` -- that needs Ted pulling
+this commit, configuring `legacy_queue_db_path` to his real queue.db's
+absolute path, stopping his own email-monitor service, and creating
+`.email_routing_mode` with `new_primary` to actually begin the trial.
+None of that is this session's to do.
