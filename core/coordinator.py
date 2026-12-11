@@ -332,16 +332,31 @@ def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
         notify_outage(msg["id"], error, retry_count, next_retry_at)
         return
 
+    # Real bug, found 2026-12-11 testing bill-v2-test's first genuine
+    # cross-node ask(): trusting the CLI's own free-text final message
+    # as "the reply" is unreliable -- a turn narrated its stay-alive
+    # intentions ("now polling in the background...") as if that
+    # narration were the answer, then exited immediately, making the
+    # claim false. The CLAUDE_node_template.md STAY-ALIVE PROTOCOL now
+    # requires every turn to mark ITS OWN originating message done via
+    # queue_cli.py's mark_done, same mechanism already used for a
+    # self-claimed message -- a real, mechanical action, not a trusted
+    # last-words guess. This raw-result fallback only fires if the
+    # turn never did that (an older/non-compliant node CLAUDE.md, or a
+    # turn that genuinely forgot) -- logged loudly since silent
+    # non-compliance is exactly what this fallback exists to catch.
+    row = queue_db.get(msg["id"])
+    if row is not None and row["status"] in ("done", "failed"):
+        log.info("%smessage id=%s already marked %s by the turn itself, session=%s",
+                  tag_prefix, msg["id"], row["status"], result.session_id)
+        queue_db.clear_outage_notice()
+        return
+    log.warning("%smessage id=%s: turn never mark_done'd its own originating message "
+                "(session=%s) -- falling back to the CLI's raw final result text",
+                tag_prefix, msg["id"], result.session_id)
     reply = result.result_text or "(turn completed with no reply text)"
-    # The visible [TEST:tag] prefix is applied HERE, once, so every
-    # transport that eventually delivers this reply (email, MCP's
-    # ask()) sees the same already-tagged text -- per Ted's own
-    # recommendation that a test reply must never be mistakable for a
-    # real one in Paul's actual history.
-    if tag:
-        reply = f"[TEST:{tag}] {reply}"
     queue_db.mark_done(msg["id"], reply)
-    log.info("%smessage id=%s done, session=%s", tag_prefix, msg["id"], result.session_id)
+    log.info("%smessage id=%s done (fallback path), session=%s", tag_prefix, msg["id"], result.session_id)
     queue_db.clear_outage_notice()
 
 

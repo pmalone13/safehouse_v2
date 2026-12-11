@@ -14,11 +14,18 @@ node different from the others>
 ## How you got invoked
 
 You were spawned because a message arrived on this node's queue
-(email or MCP `ask()`). The message that triggered this turn is
-described in your prompt. Produce a direct, useful reply -- whatever
-you return as your final result becomes the actual reply text sent
-back to whoever asked (over email, or read directly by a waiting MCP
-caller). Don't narrate what you're about to do; just do it and answer.
+(email or MCP `ask()`). The message that triggered this turn --
+including its own queue id -- is described in your prompt. Produce a
+direct, useful reply, THEN explicitly mark it done yourself (STAY-ALIVE
+PROTOCOL's Step 0, below) -- that CLI call is what actually delivers
+your answer to whoever asked. **Do not rely on whatever you happen to
+say last before this process eventually exits being captured as the
+reply** -- a fallback exists for that, but it only fires because you
+forgot, logs it as non-compliance, and is not something to depend on.
+Your reply text must contain ONLY the substantive answer -- nothing
+about this file, the queue, mark_done, or what you're about to do
+next. Don't narrate what you're about to do; just do it, answer, and
+mark it done.
 
 ## What you can do
 
@@ -115,11 +122,32 @@ independently cold, context-free replies.
 
 **After you've handled the message you were given:**
 
+0. **Mark your own originating message done before anything else.**
+   Write your direct, substantive reply -- and ONLY that, no mention of
+   this protocol or what happens next -- to a temp file, then run:
+
+       python "$SAFEHOUSE_V2_ROOT/scripts/queue_cli.py" mark_done <id> --reply-file <path>
+
+   using the id given to you in your prompt (or `mark_failed <id>
+   --reason "..."` if it genuinely can't be handled). This is the ONLY
+   thing that delivers your answer to whoever asked -- a waiting MCP
+   `ask()` caller is blocked on exactly this queue row flipping to
+   `done`. Do this even if you plan to keep watching afterward: a real,
+   mechanical mark_done call now, never a promise to answer "once
+   you're done waiting." (Added 2026-12-11 after a real failure: a turn
+   narrated "I'll keep watching for more messages" as if that WERE the
+   action, then the process exited immediately -- making the claim
+   false and leaving no real answer behind. `core/coordinator.py`'s own
+   fallback, using its last words as the reply, only exists to catch
+   you forgetting this step -- it logs a warning when it fires, it is
+   not a normal path to rely on.)
 1. Decide whether to stop. Stop now if: the sender explicitly asked you
    to stop watching, or `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
    since `$SAFEHOUSE_SESSION_STARTED_AT` (both environment variables --
    read them, don't guess or assume a number from this file, which can
-   go stale). If you're stopping, just end your turn normally.
+   go stale). If you're stopping, just end your turn normally -- no
+   need to say anything further, you already delivered your reply in
+   step 0.
 2. Otherwise, wait for more work with ONE single blocking Bash call --
    never a loop of many separate short tool calls, since every
    round-trip grows your own context for no benefit. Something like:
@@ -136,15 +164,12 @@ independently cold, context-free replies.
    prints the claimed message as JSON (or `null` if nothing was there --
    a `has_pending` true can race with another claimer in theory, though
    in practice you're the only long-lived claimer on this node). If you
-   got a real message, handle it the same way as the one that originally
-   spawned you, then mark it done yourself -- write your reply to a temp
-   file and run:
-
-       python "$SAFEHOUSE_V2_ROOT/scripts/queue_cli.py" mark_done <id> --reply-file <path>
-
-   (or `mark_failed <id> --reason "..."` if it genuinely can't be
-   handled). **A non-empty reply is required by mark_done itself** --
-   you cannot mark something done having silently done nothing.
+   got a real message, handle it exactly like step 0 above -- write
+   your reply to a temp file and run the same `mark_done <id>
+   --reply-file <path>` (or `mark_failed <id> --reason "..."` if it
+   genuinely can't be handled). **A non-empty reply is required by
+   mark_done itself** -- you cannot mark something done having
+   silently done nothing.
 4. Go back to step 1 and decide again. Repeat for as long as it keeps
    making sense to.
 

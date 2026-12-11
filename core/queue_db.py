@@ -90,10 +90,25 @@ def mark_done(msg_id: int, reply: str) -> None:
     coordinator has a known, unfixed bug where a session can exit
     `done` having silently done nothing visible (no reply, no commit) --
     requiring a real reply string here closes that off at the one
-    place it can be enforced mechanically."""
+    place it can be enforced mechanically.
+
+    TEST-tag prefixing lives HERE, not in coordinator.py/queue_cli.py's
+    own call sites, added 2026-12-11 -- this is the one place EVERY
+    mark_done call passes through (the coordinator's own fallback for
+    an originating message, or a stay-alive turn self-marking ANY
+    message, including its own originating one, via queue_cli.py), so
+    it's the only place a TEST-tagged reply can be guaranteed to carry
+    the visible prefix regardless of which path produced it. Before
+    this, only the coordinator's own originating-message path applied
+    it -- a self-claimed message marked done via queue_cli.py never got
+    the prefix at all."""
     if not reply:
         raise ValueError("mark_done requires a non-empty reply -- use mark_failed otherwise")
     conn = _connect()
+    row = conn.execute("SELECT tag FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    tag = row[0] if row else None
+    if tag and not reply.startswith(f"[TEST:{tag}] "):
+        reply = f"[TEST:{tag}] {reply}"
     conn.execute(
         "UPDATE messages SET status = 'done', reply = ?, completed_at = ? WHERE id = ?",
         (reply, datetime.now(timezone.utc).isoformat(), msg_id),
