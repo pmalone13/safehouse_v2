@@ -14,7 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PIDFILE = REPO_ROOT / "run_node.pids.json"
 
 
-def main() -> None:
+def stop_all() -> None:
+    """Extracted out of main() 2026-12-11 so scripts/windows_service.py's
+    SvcStop can call the exact same stop logic a foreground `python
+    stop_node.py` run uses. Silent no-op if nothing's running (no
+    pidfile) -- a service stop can legitimately race a node that never
+    finished starting, that's not an error worth surfacing as one."""
     if not PIDFILE.exists():
         print("no pidfile found -- nothing appears to be running (or it was already stopped)")
         return
@@ -26,6 +31,10 @@ def main() -> None:
         except OSError as exc:
             print(f"could not stop {label} (pid {pid}): {exc} -- likely already dead")
     PIDFILE.unlink(missing_ok=True)
+
+
+def main() -> None:
+    stop_all()
 
 
 if __name__ == "__main__":

@@ -5,3 +5,4 @@ google-auth
 google-auth-oauthlib
 anyio
 tzdata  # Windows Python has no OS-level IANA tz database (unlike Linux); needed for zoneinfo to resolve real timezone names like America/New_York -- harmless no-op on Linux, which already has it
+pywin32; sys_platform == "win32"  # scripts/windows_service.py's OS-level persistence wrapper (win32serviceutil/win32service/win32event/servicemanager) -- already landed as a transitive dep of mcp on Windows, but pinned explicitly now that something load-bearing actually imports it directly; a future mcp release dropping it as a transitive dep must not silently break this. No-op on Linux (Ted's own install) via the environment marker.
