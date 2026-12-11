@@ -38,16 +38,17 @@ def _connect() -> sqlite3.Connection:
             guid TEXT,
             context TEXT,
             answers_ids TEXT,
-            reply_guid TEXT
+            reply_guid TEXT,
+            external_id TEXT
         )
     """)
-    # guid/context/answers_ids/reply_guid added 2026-12-11 (the node-to-
-    # node message envelope) onto an already-shipped table -- a plain
-    # CREATE TABLE IF NOT EXISTS above does nothing for an existing
-    # on-disk queue.db, so each column needs its own idempotent
-    # best-effort add. SQLite has no ADD COLUMN IF NOT EXISTS, hence the
-    # try/except-ignore per column rather than a fresh-install-only path.
-    for _col in ("guid", "context", "answers_ids", "reply_guid"):
+    # guid/context/answers_ids/reply_guid/external_id added 2026-12-11
+    # onto an already-shipped table -- a plain CREATE TABLE IF NOT
+    # EXISTS above does nothing for an existing on-disk queue.db, so
+    # each column needs its own idempotent best-effort add. SQLite has
+    # no ADD COLUMN IF NOT EXISTS, hence the try/except-ignore per
+    # column rather than a fresh-install-only path.
+    for _col in ("guid", "context", "answers_ids", "reply_guid", "external_id"):
         try:
             conn.execute(f"ALTER TABLE messages ADD COLUMN {_col} TEXT")
         except sqlite3.OperationalError:
@@ -64,7 +65,7 @@ def _connect() -> sqlite3.Connection:
 
 def enqueue(channel: str, source: str, payload: dict, tag: str | None = None,
             guid: str | None = None, context: str | None = None,
-            answers_ids: list[str] | None = None) -> int:
+            answers_ids: list[str] | None = None, external_id: str | None = None) -> int:
     """tag, if given, marks this a controlled-test message (Paul's
     TEST<TAG>/+TEST<TAG>@ convention, see core/test_tag.py) -- kept as
     a real column rather than buried in payload JSON specifically so
@@ -78,13 +79,36 @@ def enqueue(channel: str, source: str, payload: dict, tag: str | None = None,
     envelope (or got an un-enveloped message) should still pass
     envelope.new_guid() rather than None, so every row has at least
     local identity -- enforced here as a backstop in case a call site
-    forgets."""
+    forgets.
+
+    external_id, if given, is a stable id from the SOURCE system
+    (e.g. a Gmail message id) -- flagged by Rufus, 2026-12-11:
+    transports/paul_email_transport.py's own dedup (_seen_ids) is
+    in-memory only, reset on every restart, so a crash between
+    fetching a message and enqueueing it could silently drop that
+    message forever with no persisted backstop, unlike legacy v1's
+    external_id UNIQUE constraint. Rather than a real UNIQUE constraint
+    (would need rebuilding the already-shipped table, riskier than
+    this warrants), this is a plain check-before-insert: if a row with
+    this exact (channel, external_id) already exists, its id is
+    returned unchanged and nothing new is inserted. Safe without a
+    transactional guard here because every external_id-passing caller
+    today is a single-threaded poll loop, not a concurrent claimer --
+    unlike claim_next(), which genuinely needs BEGIN IMMEDIATE."""
     conn = _connect()
+    if external_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM messages WHERE channel = ? AND external_id = ?",
+            (channel, external_id),
+        ).fetchone()
+        if existing is not None:
+            conn.close()
+            return existing[0]
     cur = conn.execute(
-        "INSERT INTO messages (channel, source, payload, created_at, tag, guid, context, answers_ids) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (channel, source, payload, created_at, tag, guid, context, "
+        "answers_ids, external_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat(), tag,
-         guid or envelope.new_guid(), context, json.dumps(list(answers_ids or []))),
+         guid or envelope.new_guid(), context, json.dumps(list(answers_ids or [])), external_id),
     )
     conn.commit()
     row_id = cur.lastrowid

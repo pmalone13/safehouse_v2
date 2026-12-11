@@ -1,14 +1,25 @@
 """Shared node-to-node message envelope. Per Paul's direct instruction
-(2026-12-11): any message that crosses a transport boundary -- MCP
-ask()/check_result(), the Paul-facing email channel, the peer
-email_transport.py channel -- carries a trailing JSON block after its
-free-text content, giving every message a real cross-node identity
-for the first time. Before this, a message's only id was queue.db's
-local autoincrement integer, meaningless once it left the one node
-that assigned it -- there was no way for a reply to explicitly say
-which earlier message(s) it was answering, especially across a
+(2026-12-11): any message sent NODE-TO-NODE -- MCP ask()/check_result(),
+the peer email_transport.py channel -- carries a trailing JSON block
+after its free-text content, giving every message a real cross-node
+identity for the first time. Before this, a message's only id was
+queue.db's local autoincrement integer, meaningless once it left the
+one node that assigned it -- there was no way for a reply to explicitly
+say which earlier message(s) it was answering, especially across a
 stay-alive session that self-claims and answers several messages in
 one long-lived turn.
+
+Deliberately scoped to node-to-node channels ONLY -- caught by Rufus
+reviewing this file, 2026-12-11: an earlier revision of this docstring
+claimed coverage of "the Paul-facing email channel" too, which was
+never actually true (transports/paul_email_transport.py was reverted
+out of this mechanism during the same build pass, on purpose) and
+should never become true -- that channel is human-to-node, not
+node-to-node, and nobody wants a raw --safehouse-meta-- JSON block
+sitting at the bottom of Paul's own readable inbox. If a future change
+ever needs Paul's own channel to carry this envelope too, that's a
+deliberate, separate decision to make explicitly, not something to
+infer from this file alone.
 
 Wire format: "<message text>" + DELIMITER + a JSON object:
     {"ID": "<guid>", "context": "<str|null>", "answersIds": ["<guid>", ...]}

@@ -134,7 +134,14 @@ def ingest(service, config, query: str = "in:inbox") -> int:
             "thread_id": detail["thread_id"],
             "in_reply_to_header": detail["message_id_header"],
         }
-        queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag)
+        # external_id=message_id -- added 2026-12-11, flagged by Rufus:
+        # _seen_ids above is in-memory only, reset on every restart, so
+        # a crash between fetching this message and enqueueing it could
+        # otherwise silently drop it forever. Passing the real Gmail
+        # message id gives queue_db.enqueue() a persisted backstop --
+        # even across a restart that wipes _seen_ids, re-fetching this
+        # same message_id next poll will no-op instead of double-enqueueing.
+        queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag, external_id=message_id)
         _seen_ids.add(message_id)
         if tag:
             log.info("enqueued TEST-tagged [%s] email from=%r message_id=%s", tag, detail["sender"], message_id)
