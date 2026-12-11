@@ -384,6 +384,26 @@ def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
     try:
         result = spawn_claude(build_prompt(msg, node_name), cwd=projects_dir)
     except (subprocess.TimeoutExpired, RuntimeError) as e:
+        # Real bug, found live 2026-12-11 (Rufus's own feedback message,
+        # id=18, on bill-v2-test): a turn can correctly mark_done its
+        # OWN originating message via queue_cli.py (Step 0), then
+        # continue into the STAY-ALIVE PROTOCOL's own wait/self-claim
+        # loop, and ONLY THEN hit an unrelated failure (confirmed here:
+        # a genuine Claude usage-limit cutoff mid-session) -- at which
+        # point spawn_claude() raises, and this except block used to
+        # unconditionally overwrite an ALREADY-GOOD reply with
+        # 'retry_pending', guaranteeing the message gets reprocessed
+        # from scratch (a real second spawn, real cost) despite already
+        # having a correct answer sitting in the row. Same "did the turn
+        # already handle this" check as the success path below, just
+        # needed here too -- a message already done/failed by the time
+        # of a LATER failure must never be touched by that failure.
+        row = queue_db.get(msg["id"])
+        if row is not None and row["status"] in ("done", "failed"):
+            log.info("%smessage id=%s already marked %s by the turn itself before a later "
+                      "failure (%s) -- leaving it alone, not retrying an already-answered message",
+                      tag_prefix, msg["id"], row["status"], str(e)[:200])
+            return
         error = str(e)
         retry_count = prior_retries + 1
         log.warning("%smessage id=%s failed (attempt %s): %s", tag_prefix, msg["id"], retry_count, error)
