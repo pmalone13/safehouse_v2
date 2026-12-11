@@ -71,6 +71,26 @@ def ingest(service, config, query: str = "in:inbox") -> int:
     for message_id in reversed(new_ids):  # oldest-of-the-new first
         detail = google_client.get_message_detail(service, message_id)
 
+        # Skip self-sent mail outright -- added 2026-12-11, same bug shape
+        # legacy Ted's own email_monitor.py already hit and fixed
+        # (OWN_ADDRESS guard, 2026-11-30). Every reply THIS node sends is
+        # itself a message FROM config.gmail_account; with no guard, the
+        # next poll re-ingests that reply as "new" inbound mail and
+        # re-answers it, or relays it into legacy's queue.db and loops
+        # there instead -- confirmed live as a real, actively-running
+        # loop (4 real claude -p spawns off one test email) during the
+        # 2026-12-11 cutover attempt. Paul never sends mail FROM this
+        # account, only TO it, so skipping any message whose sender is
+        # this account's own address is always safe, LEGACY-tagged or
+        # not -- placed ahead of the relay check below on purpose, so a
+        # self-send can never loop through legacy's queue either.
+        if config.gmail_account and config.gmail_account in detail["sender"]:
+            _seen_ids.add(message_id)
+            log.info("skipped self-sent email from=%r subject=%r message_id=%s "
+                      "-- this node's own outbound reply, not new inbound traffic",
+                      detail["sender"], detail["subject"], message_id)
+            continue
+
         # LEGACY relay check -- added 2026-12-07, Ted' as the new sole
         # poller/primary. Runs BEFORE the TEST<TAG> handling below and
         # is a completely separate decision: if this node is configured
