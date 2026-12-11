@@ -39,6 +39,10 @@ class NodeConfig:
     aag_scheduler_poll_seconds: int
     twilio_keys_path: Path | None
     twilio_config_path: Path | None
+    twilio_auth_token_path: Path
+    twilio_webhook_port: int | None
+    twilio_webhook_url: str | None
+    twilio_allowed_sender_digits: str | None
     legacy_queue_db_path: Path | None
     email_routing_mode_path: Path
 
@@ -109,6 +113,35 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
             Path(raw["twilio_config_path"]) if raw.get("twilio_config_path")
             else Path.home() / ".keys" / "twilioConfig"
         ),
+        # The classic Account Auth Token (NOT the API Key/Secret pair
+        # above -- a different credential) used only to verify Twilio's
+        # own webhook signature on an INBOUND request. Same
+        # $HOME/.keys/... convention and reasoning as twilio_keys_path.
+        twilio_auth_token_path=(
+            Path(raw["twilio_auth_token_path"]) if raw.get("twilio_auth_token_path")
+            else Path.home() / ".keys" / "twilioAuthToken"
+        ),
+        # Twilio INBOUND webhook -- the one piece this repo's own
+        # CLAUDE.md flagged as "deliberately NOT built," pending Paul
+        # making the public-facing security-model decision himself. All
+        # three of these must be set for transports/twilio_webhook.py to
+        # bind at all (see its own main()) -- absent-by-default is the
+        # safe posture for the one genuinely public-facing surface in
+        # this whole architecture, same "feature absent until
+        # configured" convention as legacy_queue_db_path below.
+        #   twilio_webhook_port: local port this node's webhook listens
+        #     on (127.0.0.1 only -- reached via a reverse proxy, same
+        #     binding convention as legacy Ted's own gunicorn webhook).
+        #   twilio_webhook_url: the exact public URL actually registered
+        #     with Twilio (e.g. "https://idealfed.com/twilio/inbound-sms")
+        #     -- used for signature verification, never derived from
+        #     request headers, so no proxy-header trust is needed.
+        #   twilio_allowed_sender_digits: Paul's own number, digits only
+        #     -- the sender allowlist. No default: an unconfigured node
+        #     must never guess whose texts to trust.
+        twilio_webhook_port=raw.get("twilio_webhook_port"),
+        twilio_webhook_url=raw.get("twilio_webhook_url"),
+        twilio_allowed_sender_digits=raw.get("twilio_allowed_sender_digits"),
         # Both None/absent = this node isn't relaying to a legacy
         # transactor at all (core/legacy_relay.py's caller must check
         # for None and skip relay logic entirely, same "feature absent

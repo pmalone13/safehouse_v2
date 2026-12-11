@@ -1,10 +1,18 @@
 """Starts everything one node needs: the log server first (everything
 else silently drops log records if it isn't up), then the coordinator,
-the MCP server, the peer email-transport poll loop, and the
-Paul-facing email ingest. Each runs as its own subprocess -- same
+the MCP server, the peer email-transport poll loop, the Paul-facing
+email ingest, and (2026-12-11) the Paul-facing Twilio SMS webhook +
+its reply-delivery loop. Each runs as its own subprocess -- same
 "separate processes per concern" convention as bayhouse's
 start_all.ps1, written in plain Python instead of PowerShell so the
 identical script runs on Ted's Linux VM too.
+
+twilio_webhook/twilio_poll_loop always spawn (same "every node gets
+the same process set" convention every other entry here already
+follows) but no-op immediately if twilio_webhook_port/
+twilio_webhook_url/twilio_allowed_sender_digits aren't all configured
+in this node's own node_config.json -- see transports/twilio_webhook.py's
+and scripts/twilio_poll_loop.py's own main() for the exact gate.
 
 Run from the repo root:
     venv/bin/python scripts/run_node.py   (Linux)
@@ -43,6 +51,8 @@ def start_all() -> dict[str, subprocess.Popen]:
     procs["mcp_server"] = _spawn("mcp_server", "-m", "transports.mcp_server")
     procs["email_poll_loop"] = _spawn("email_poll_loop", "-m", "scripts.email_poll_loop")
     procs["paul_email_transport"] = _spawn("paul_email_transport", "-m", "transports.paul_email_transport")
+    procs["twilio_webhook"] = _spawn("twilio_webhook", "-m", "transports.twilio_webhook")
+    procs["twilio_poll_loop"] = _spawn("twilio_poll_loop", "-m", "scripts.twilio_poll_loop")
     procs["aag_scheduler"] = _spawn("aag_scheduler", "-m", "scripts.aag_scheduler")
     procs["webapp"] = _spawn("webapp", "-m", "core.webapp")
 

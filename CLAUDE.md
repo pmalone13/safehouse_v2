@@ -923,3 +923,127 @@ this commit, configuring `legacy_queue_db_path` to his real queue.db's
 absolute path, stopping his own email-monitor service, and creating
 `.email_routing_mode` with `new_primary` to actually begin the trial.
 None of that is this session's to do.
+
+## TWILIO INBOUND WEBHOOK -- the deferred decision, made (2026-12-11)
+
+The pause point flagged in the TWILIO SEND section above ("Ted' as
+primary for text is still blocked on this one decision") is resolved.
+Live session, Paul directing, right after confirming Ted' had become
+primary for email: Paul asked directly whether Ted' is now also
+primary for text with legacy reachable for testing -- the honest
+answer at that moment was no (legacy's own public-facing webhook
+infra, and legacy's coordinator, had both been deliberately stopped a
+few turns earlier for an unrelated "idle machine" stabilization step).
+Paul then made the exact security-model call this file asked for and
+told Ted to build it: **reuse the existing public domain+TLS+reverse-
+proxy (idealfed.com) legacy's own webhook already rides, pointed at
+this node's own new local port instead of legacy's.**
+
+**Built, mirroring `transports/paul_email_transport.py`'s shape and
+`core/webapp.py`'s "plain stdlib http.server, no framework"
+convention (Flask was never ported in, matching how the email side
+already avoided adding a dependency just for this):**
+
+- **`core/config.py`** -- three new `NodeConfig` fields, all optional
+  and OFF by default (same "feature absent until configured" posture
+  as `legacy_queue_db_path`): `twilio_webhook_port`, `twilio_webhook_url`
+  (the exact public URL registered with Twilio -- used for signature
+  verification, never derived from request/proxy headers),
+  `twilio_allowed_sender_digits` (Paul's own number, digits only -- no
+  default, an unconfigured node must never guess whose texts to
+  trust). Plus `twilio_auth_token_path` (defaults to
+  `$HOME/.keys/twilioAuthToken`, same convention as the existing
+  `twilio_keys_path`/`twilio_config_path` -- a DIFFERENT credential
+  from the API Key/Secret pair those use, the classic Account Auth
+  Token needed only to verify an inbound webhook's signature).
+- **`transports/twilio_webhook.py`** (new) -- the inbound half. Plain
+  `http.server`, bound to `127.0.0.1` only (reached via the reverse
+  proxy, same binding convention as legacy's own gunicorn webhook).
+  Security model ported near-verbatim from legacy's `twilio_webhook.py`:
+  HMAC-SHA1 signature validation against the Account Auth Token
+  (fails closed on a missing token file or a mismatch -- 403), then a
+  digits-only sender allowlist (anything else acknowledged with empty
+  TwiML, never enqueued). TEST-tag and LEGACY-tag/routing-mode handling
+  exactly mirror `paul_email_transport.py`'s own `ingest()` -- a
+  TEST-tagged text is answered HERE (not diverted, so legacy and Ted'
+  never double-answer the same tagged message), a LEGACY-tagged text
+  (or anything while routing mode reads `legacy_only`) relays into
+  legacy's own `queue.db` via `core/legacy_relay.py`'s
+  `relay_to_legacy()`, generalized in this same pass to take a
+  `channel` argument (was hardcoded to `"email"`) so it can relay
+  with `channel="text"` too. No self-send guard needed, unlike the
+  email side -- structurally can't loop, since Twilio only ever calls
+  this webhook for genuine inbound SMS, never for this node's own
+  outbound sends.
+- **`scripts/twilio_poll_loop.py`** (new) -- reply delivery only, a
+  separate process from the webhook (same "a slow/stuck handler
+  shouldn't block the other direction" reasoning as every other
+  split-ingest/deliver pair in this repo). Polls `queue_db.
+  get_unreplied_done("text")` every 15s, sends via the already-existing
+  `transports/twilio_client.send_sms()`, marks replied on success,
+  leaves it pending (retries next cycle) on a `TwilioError`.
+- **`scripts/run_node.py`** -- both wired into `start_all()` as two
+  more unconditional subprocesses (same "every node gets the same
+  process set, individual features no-op if unconfigured" convention
+  as every other optional feature here); a node with the three new
+  config fields unset just logs once and exits cleanly, same as
+  `paul_email_transport.py` does today when Gmail credentials aren't
+  configured.
+- **`node_config.example.json`** -- documents the three new fields
+  with Ted's own real values as the example (port 8767, the real
+  `idealfed.com` URL legacy already uses, Paul's real digits) so the
+  schema is self-explanatory for the next node that enables this.
+
+**Known, accepted gap, scoped out of this pass deliberately**:
+legacy's webhook also downloads and transcribes audio MMS attachments
+(`voice_transcribe.py`, faster-whisper) before enqueueing -- NOT ported
+here, to avoid adding a real new CPU-only ML dependency unreviewed in
+a live-session fix. A voice message or any other MMS media arriving
+at this new webhook today is acknowledged and silently not enqueued
+(text-only, same scope legacy already applied to non-audio MMS).
+Revisit if this actually comes up in practice -- same posture as the
+already-accepted email-relay voice gap above.
+
+**Verified live, locally, without touching nginx or going publicly
+live**: redeployed ted-v2 with both new processes -- `twilio_webhook`
+bound and listening on `127.0.0.1:8767`, `twilio_poll_loop` started
+and logged its own "not configured" exit path correctly during an
+earlier dry run before `node_config.json` had the three new keys
+filled in. Then, with real values filled in, sent a REAL
+correctly-HMAC-signed simulated Twilio POST (same signature algorithm,
+built independently in the test, not reusing any webhook code) against
+the live local port: returned `200` + the exact empty-TwiML body,
+enqueued on channel `'text'` with the right payload shape
+(`{"text": ..., "files": []}`) and `external_id` set to the simulated
+`MessageSid`. **This test message was NOT TEST-tagged (an oversight in
+the test itself, not the code) -- it was picked up by the real
+coordinator like any other production message, answered by a real
+spawned `claude -p` turn, and delivered as a genuine SMS to Paul's
+actual phone by `twilio_poll_loop`, all within about 30 seconds.**
+Confirms the full pipeline works end to end for real -- webhook ->
+queue -> coordinator -> spawn -> reply -> SMS delivery -- but also
+confirms this webhook has no "this is obviously a test" safety net of
+its own; relying entirely on whoever sends a real inbound SMS to use
+the `TEST<TAG>` convention if a visibly-marked test reply is wanted.
+
+**NOT done, explicitly left as a separate decision for Paul**:
+1. **The nginx route itself is not yet repointed.** `/twilio/
+   inbound-sms`'s `proxy_pass` on this box currently still targets
+   `127.0.0.1:8092` (legacy's webhook) -- this node's new `:8767` is
+   proven working locally but is not yet what real Twilio traffic from
+   the internet would reach. Repointing it is a one-line
+   `proxy_pass` edit in this box's own nginx config (outside this
+   repo, not something `git push` carries) plus `nginx -t && systemctl
+   reload nginx` -- and `nginx` itself is currently stopped anyway
+   (an earlier, unrelated "idle machine" stabilization step this same
+   session). Not applied without being asked, since it's the step
+   that actually exposes a public endpoint and starts routing Paul's
+   real phone traffic through brand-new code.
+2. Legacy's own `twilio_webhook.py`/`safehouse-twilio-webhook.service`
+   are untouched -- once nginx is repointed, that service becomes
+   redundant for INBOUND the same way `safehouse-email-monitor.service`
+   already did for email, but nothing here stops or disables it.
+3. Not verified against the real Twilio API/a genuine cross-internet
+   webhook call -- only a local, self-signed simulation, same
+   "not verified against the real Twilio API" caveat `transports/
+   twilio_client.py`'s own section above already carries for sends.
