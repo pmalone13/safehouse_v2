@@ -14,7 +14,7 @@ ask() tool does:
 """
 from pathlib import Path
 
-from core import queue_db
+from core import envelope, queue_db
 from core.commands import parse
 from core.config import load_peers
 from core.dispatch import handle as handle_fixed_command
@@ -64,14 +64,30 @@ def ingest(service, node_name: str) -> int:
                     text = None  # a real file, not text
 
                 processed += 1
+                env = None
                 if text is not None:
-                    parsed = parse(text)
+                    # Node-to-node envelope, added 2026-12-11 per Paul's
+                    # direct instruction -- parsed first so fixed-command
+                    # detection below still works even if the sending
+                    # peer envelopes EVERY message, "ping" included.
+                    # Gracefully degrades (a fresh local guid, empty
+                    # context/answersIds) against an older peer that
+                    # doesn't speak this convention yet.
+                    env = envelope.parse(text)
+                    message_text = env["message"]
+                    parsed = parse(message_text)
                     if parsed is not None:
                         command, arg = parsed
+                        # Fixed commands stay UNENVELOPED on the way out,
+                        # same scoping as MCP's own ping/status/help/
+                        # run_action -- a synchronous liveness/RPC-style
+                        # reply has no multi-turn conversation to thread,
+                        # so wrapping it in GUID bookkeeping is pure
+                        # overhead with nothing to track.
                         reply = handle_fixed_command(command, arg, node_name)
                         _send_reply(service, peer, key, reply)
                         continue
-                    payload = {"peer": peer_name, "text": text, "files": []}
+                    payload = {"peer": peer_name, "text": message_text, "files": []}
                 else:
                     payload = {
                         "peer": peer_name, "text": f"File received: {att['filename']}",
@@ -86,7 +102,11 @@ def ingest(service, node_name: str) -> int:
                     # size cap below implies.
                     import base64
                     payload["files"][0]["content_bytes_b64"] = base64.b64encode(decrypted).decode("ascii")
-                queue_db.enqueue("email", peer_name, payload)
+                if env is not None:
+                    queue_db.enqueue("email", peer_name, payload, guid=env["guid"],
+                                      context=env["context"], answers_ids=env["answers_ids"])
+                else:
+                    queue_db.enqueue("email", peer_name, payload)
     return processed
 
 
@@ -122,7 +142,14 @@ def deliver_pending_replies(service) -> int:
             log.warning("message id=%s: can't deliver to peer %r, can't read key file %s: %s",
                         row["id"], row["source"], peer.fernet_key_path, exc)
             continue
-        _send_reply(service, peer, key, row["reply"] or "(no reply text)")
+        # Node-to-node envelope on the way out -- answersIds=[this row's
+        # own guid], context inherited, same pattern as MCP's ask().
+        wire_text, _ = envelope.build(
+            row["reply"] or "(no reply text)", context=row.get("context"),
+            answers_ids=[row["guid"]] if row.get("guid") else [],
+            guid=row.get("reply_guid"),
+        )
+        _send_reply(service, peer, key, wire_text)
         queue_db.mark_replied(row["id"])
         delivered += 1
     return delivered

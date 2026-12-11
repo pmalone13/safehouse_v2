@@ -40,7 +40,32 @@ def cmd_claim_next(args) -> int:
 
 
 def cmd_mark_done(args) -> int:
-    reply = Path(args.reply_file).read_text(encoding="utf-8")
+    raw = Path(args.reply_file).read_text(encoding="utf-8")
+    # Added 2026-12-11, same reasoning as core/coordinator.py's
+    # spawn_claude() --json-schema change: the reply-file content is
+    # REQUIRED to be a JSON object shaped {"message": "<answer>"} --
+    # never raw prose directly -- so there's a single, mechanical place
+    # to extract "the real answer" from, with nowhere for unrelated
+    # process narration to hide. A turn that writes plain text here
+    # instead (non-compliant with CLAUDE_node_template.md's STAY-ALIVE
+    # PROTOCOL) still gets its message delivered -- this is a reliability
+    # mechanism, not a validator that should ever silently eat a real
+    # reply -- but it's logged loudly to stderr so non-compliance is
+    # visible rather than invisibly "just working."
+    reply = raw
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "message" in parsed:
+            reply = parsed["message"]
+        else:
+            print(f"WARNING: reply-file for id={args.id} parsed as JSON but had no "
+                  f"'message' key -- using the raw file content as the reply instead.",
+                  file=sys.stderr)
+    except json.JSONDecodeError:
+        print(f"WARNING: reply-file for id={args.id} was not valid JSON "
+              f"(expected {{\"message\": \"...\"}}) -- using the raw file content "
+              f"as the reply instead. This should always be JSON per "
+              f"CLAUDE_node_template.md's STAY-ALIVE PROTOCOL.", file=sys.stderr)
     queue_db.mark_done(args.id, reply)
     print(f"message id={args.id} marked done ({len(reply)} char reply).")
     return 0

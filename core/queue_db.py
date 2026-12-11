@@ -11,6 +11,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from core import envelope
+
 DB_PATH = Path(__file__).resolve().parent.parent / "queue.db"
 
 
@@ -32,9 +34,24 @@ def _connect() -> sqlite3.Connection:
             retry_count INTEGER NOT NULL DEFAULT 0,
             last_error TEXT,
             next_retry_at TEXT,
-            tag TEXT
+            tag TEXT,
+            guid TEXT,
+            context TEXT,
+            answers_ids TEXT,
+            reply_guid TEXT
         )
     """)
+    # guid/context/answers_ids/reply_guid added 2026-12-11 (the node-to-
+    # node message envelope) onto an already-shipped table -- a plain
+    # CREATE TABLE IF NOT EXISTS above does nothing for an existing
+    # on-disk queue.db, so each column needs its own idempotent
+    # best-effort add. SQLite has no ADD COLUMN IF NOT EXISTS, hence the
+    # try/except-ignore per column rather than a fresh-install-only path.
+    for _col in ("guid", "context", "answers_ids", "reply_guid"):
+        try:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {_col} TEXT")
+        except sqlite3.OperationalError:
+            pass
     conn.execute("""
         CREATE TABLE IF NOT EXISTS outage_notice (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -45,16 +62,29 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def enqueue(channel: str, source: str, payload: dict, tag: str | None = None) -> int:
+def enqueue(channel: str, source: str, payload: dict, tag: str | None = None,
+            guid: str | None = None, context: str | None = None,
+            answers_ids: list[str] | None = None) -> int:
     """tag, if given, marks this a controlled-test message (Paul's
     TEST<TAG>/+TEST<TAG>@ convention, see core/test_tag.py) -- kept as
     a real column rather than buried in payload JSON specifically so
     it's SQL-filterable when reviewing a test run afterward, per Ted's
-    own recommendation when this convention was agreed cross-system."""
+    own recommendation when this convention was agreed cross-system.
+
+    guid/context/answers_ids come from core/envelope.py's parse() of
+    the inbound message -- same "real column, not buried in JSON"
+    reasoning as tag, applied to the node-to-node envelope added
+    2026-12-11. guid is never left null: a caller that didn't parse an
+    envelope (or got an un-enveloped message) should still pass
+    envelope.new_guid() rather than None, so every row has at least
+    local identity -- enforced here as a backstop in case a call site
+    forgets."""
     conn = _connect()
     cur = conn.execute(
-        "INSERT INTO messages (channel, source, payload, created_at, tag) VALUES (?, ?, ?, ?, ?)",
-        (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat(), tag),
+        "INSERT INTO messages (channel, source, payload, created_at, tag, guid, context, answers_ids) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat(), tag,
+         guid or envelope.new_guid(), context, json.dumps(list(answers_ids or []))),
     )
     conn.commit()
     row_id = cur.lastrowid
@@ -66,7 +96,7 @@ def claim_next(claimed_by: str) -> dict | None:
     conn = _connect()
     conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
-        "SELECT id, channel, source, payload, tag FROM messages "
+        "SELECT id, channel, source, payload, tag, guid, context, answers_ids FROM messages "
         "WHERE status = 'unclaimed' ORDER BY id ASC LIMIT 1"
     ).fetchone()
     if row is None:
@@ -80,7 +110,8 @@ def claim_next(claimed_by: str) -> dict | None:
     )
     conn.commit()
     conn.close()
-    return {"id": msg_id, "channel": row[1], "source": row[2], "payload": json.loads(row[3]), "tag": row[4]}
+    return {"id": msg_id, "channel": row[1], "source": row[2], "payload": json.loads(row[3]), "tag": row[4],
+            "guid": row[5], "context": row[6], "answers_ids": json.loads(row[7] or "[]")}
 
 
 def mark_done(msg_id: int, reply: str) -> None:
@@ -101,7 +132,15 @@ def mark_done(msg_id: int, reply: str) -> None:
     the visible prefix regardless of which path produced it. Before
     this, only the coordinator's own originating-message path applied
     it -- a self-claimed message marked done via queue_cli.py never got
-    the prefix at all."""
+    the prefix at all.
+
+    Also mints this reply's own `reply_guid` here, same single-mutation-
+    point reasoning -- the actual node-to-node envelope (context
+    inherited from the message being answered, answersIds=[this
+    message's own guid]) is built by the TRANSPORT at send time
+    (core/envelope.py's build()), but the reply's identity is assigned
+    once, here, so it's stable no matter how many times a transport
+    reads this row before actually shipping it out."""
     if not reply:
         raise ValueError("mark_done requires a non-empty reply -- use mark_failed otherwise")
     conn = _connect()
@@ -110,8 +149,8 @@ def mark_done(msg_id: int, reply: str) -> None:
     if tag and not reply.startswith(f"[TEST:{tag}] "):
         reply = f"[TEST:{tag}] {reply}"
     conn.execute(
-        "UPDATE messages SET status = 'done', reply = ?, completed_at = ? WHERE id = ?",
-        (reply, datetime.now(timezone.utc).isoformat(), msg_id),
+        "UPDATE messages SET status = 'done', reply = ?, reply_guid = ?, completed_at = ? WHERE id = ?",
+        (reply, envelope.new_guid(), datetime.now(timezone.utc).isoformat(), msg_id),
     )
     conn.commit()
     conn.close()
@@ -130,7 +169,8 @@ def mark_failed(msg_id: int, reason: str = "") -> None:
 def get(msg_id: int) -> dict | None:
     conn = _connect()
     row = conn.execute(
-        "SELECT id, channel, source, payload, status, reply, tag FROM messages WHERE id = ?",
+        "SELECT id, channel, source, payload, status, reply, tag, guid, context, answers_ids, reply_guid "
+        "FROM messages WHERE id = ?",
         (msg_id,),
     ).fetchone()
     conn.close()
@@ -139,6 +179,7 @@ def get(msg_id: int) -> dict | None:
     return {
         "id": row[0], "channel": row[1], "source": row[2],
         "payload": json.loads(row[3]), "status": row[4], "reply": row[5], "tag": row[6],
+        "guid": row[7], "context": row[8], "answers_ids": json.loads(row[9] or "[]"), "reply_guid": row[10],
     }
 
 
@@ -213,14 +254,15 @@ def get_unreplied_done(channel: str) -> list[dict]:
     an MCP tool call does."""
     conn = _connect()
     rows = conn.execute(
-        "SELECT id, channel, source, payload, status, reply, tag FROM messages "
-        "WHERE channel = ? AND status IN ('done', 'failed') AND replied_at IS NULL",
+        "SELECT id, channel, source, payload, status, reply, tag, guid, context, answers_ids, reply_guid "
+        "FROM messages WHERE channel = ? AND status IN ('done', 'failed') AND replied_at IS NULL",
         (channel,),
     ).fetchall()
     conn.close()
     return [
         {"id": r[0], "channel": r[1], "source": r[2], "payload": json.loads(r[3]),
-         "status": r[4], "reply": r[5], "tag": r[6]}
+         "status": r[4], "reply": r[5], "tag": r[6],
+         "guid": r[7], "context": r[8], "answers_ids": json.loads(r[9] or "[]"), "reply_guid": r[10]}
         for r in rows
     ]
 

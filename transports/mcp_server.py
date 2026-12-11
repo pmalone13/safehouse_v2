@@ -23,7 +23,7 @@ import time
 
 from mcp.server.mcpserver import MCPServer
 
-from core import queue_db
+from core import envelope, queue_db
 from core.config import load_config
 from core.dispatch import handle as handle_fixed_command
 from core.logging_setup import get_logger
@@ -54,20 +54,44 @@ def run_action(name: str) -> str:
     return handle_fixed_command("run_action", name, CONFIG.node_name)
 
 
+def _wire_reply(row: dict) -> str:
+    """Wraps a done/failed queue row's reply text into the node-to-node
+    envelope before it ever crosses back out to a caller -- added
+    2026-12-11 per Paul's direct instruction that ANY message, ask() or
+    otherwise, carries a trailing {"ID", "context", "answersIds"} JSON
+    block. answersIds is always [this row's own guid] -- a reply
+    unambiguously answers the specific message that spawned it; context
+    is inherited so a whole exchange keeps one label across replies."""
+    text, _ = envelope.build(
+        row["reply"] or "", context=row.get("context"),
+        answers_ids=[row["guid"]] if row.get("guid") else [],
+        guid=row.get("reply_guid"),
+    )
+    return text
+
+
 @mcp.tool()
 def ask(question: str, files: list[dict] | None = None, timeout_seconds: int = 180) -> str:
     """files, if given: [{"filename": str, "content_bytes_b64": str}, ...].
     Blocks up to timeout_seconds waiting for the coordinator to finish;
     past that, tells the caller to poll check_result() instead of
     hanging indefinitely (a slow retry/backoff cycle can legitimately
-    take far longer than any caller should block on)."""
-    payload = {"text": question, "files": files or []}
-    msg_id = queue_db.enqueue("mcp", "peer", payload)
+    take far longer than any caller should block on).
+
+    `question` is expected to carry the node-to-node envelope (a
+    trailing {"ID", "context", "answersIds"} JSON block, per
+    core/envelope.py) -- gracefully degrades to a plain un-enveloped
+    question if the caller doesn't send one yet, so an older peer isn't
+    broken by this requirement."""
+    parsed = envelope.parse(question)
+    payload = {"text": parsed["message"], "files": files or []}
+    msg_id = queue_db.enqueue("mcp", "peer", payload, guid=parsed["guid"],
+                              context=parsed["context"], answers_ids=parsed["answers_ids"])
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         row = queue_db.get(msg_id)
         if row["status"] in ("done", "failed"):
-            return row["reply"] or ""
+            return _wire_reply(row)
         time.sleep(1)
     return f"still processing (queue id {msg_id}) -- call check_result({msg_id}) to poll for it"
 
@@ -78,7 +102,7 @@ def check_result(queue_id: int) -> str:
     if row is None:
         return f"no such queue id: {queue_id}"
     if row["status"] in ("done", "failed"):
-        return row["reply"] or ""
+        return _wire_reply(row)
     return f"still {row['status']}"
 
 

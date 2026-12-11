@@ -81,6 +81,59 @@ def _parse_json_object(text: str, context: str) -> dict:
     return obj
 
 
+# Constrains the spawn's own FINAL conversational output (what
+# --output-format json's "result" field holds once the whole process
+# exits) to exactly one field -- added 2026-12-11 after a real,
+# reproducible failure: trusting the CLI's free-text final message as
+# "the reply" let a turn narrate its own internal process/protocol
+# mechanics (e.g. "now polling the queue in the background...") as if
+# that narration WERE the answer, three different ways in three
+# consecutive tries, despite increasingly explicit prose instructions
+# telling it not to. A schema closes this structurally rather than by
+# asking nicely: there is no "elsewhere" in the output for narration to
+# hide, since only the labeled "message" field is ever extracted --
+# same technique already proven in this repo by core/aag_evaluator.py's
+# EVALUATE_JSON_SCHEMA. This governs the FALLBACK path only (see
+# process_one() below) -- a compliant turn marks its own originating
+# message done via queue_cli.py (same {"message": ...} shape, enforced
+# in scripts/queue_cli.py's cmd_mark_done()) well before this schema's
+# "final result" is ever captured.
+FINAL_RESULT_JSON_SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {"message": {"type": "string"}},
+    "required": ["message"],
+})
+
+# Real, intermittent artifact already found once in this repo
+# (core/aag_evaluator.py's own EVALUATE_JSON_SCHEMA spawns, 2026-12-06):
+# a --json-schema-constrained field can come back with literal trailing
+# "</message>\n</invoke>\n"-shaped text -- a structured-output
+# serialization boundary leak, not a display artifact. Same defensive
+# strip applied here on the same class of field for the same reason.
+_TRAILING_TAG_ARTIFACT_RE = re.compile(r"(</\w+>\s*)+$")
+
+
+def _extract_message(raw_result: str | None) -> str:
+    """raw_result is the CLI's own final "result" string, which should
+    be a JSON object shaped {"message": "..."} per FINAL_RESULT_JSON_SCHEMA
+    above. Never raises -- a turn that somehow still produced plain
+    prose (schema enforcement failing open, or an older claude binary)
+    falls back to that raw text rather than losing the reply outright,
+    but logs loudly since this means the structural fix didn't actually
+    apply this time."""
+    if not raw_result:
+        return "(turn completed with no reply text)"
+    try:
+        parsed = _parse_json_object(raw_result, "spawn's --json-schema result")
+        if isinstance(parsed, dict) and "message" in parsed:
+            return _TRAILING_TAG_ARTIFACT_RE.sub("", parsed["message"]).rstrip()
+    except RuntimeError:
+        pass
+    log.warning("spawn's final result was not the expected {\"message\": ...} shape -- "
+                "using the raw text as-is: %r", raw_result[:300])
+    return raw_result
+
+
 CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
 PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
@@ -232,7 +285,17 @@ def build_prompt(msg: dict, node_name: str) -> str:
         f"Message:\n{payload.get('text', '')}\n\n"
         f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
         "Read the root CLAUDE.md in this directory first to orient "
-        "yourself, then handle this message and produce a direct reply. "
+        "yourself, then handle this message and produce a direct reply.\n\n"
+        "IMPORTANT, read before replying: your reply is NOT whatever you say "
+        "last in this conversation -- that old behavior proved unreliable. "
+        "You must explicitly mark this message (queue id above) done "
+        "yourself, per CLAUDE.md's STAY-ALIVE PROTOCOL Step 0, by writing "
+        "a JSON object shaped exactly {\"message\": \"<your answer>\"} "
+        "(nothing else -- no narration about this process, the queue, or "
+        "what you're about to do next) to a temp file and running "
+        "queue_cli.py's mark_done command on it. A raw-text fallback exists "
+        "if you forget, but it only fires because you forgot, and is logged "
+        "as non-compliance -- never rely on it.\n\n"
         "After that, see CLAUDE.md's STAY-ALIVE PROTOCOL section for "
         "whether to keep watching for further messages before this turn "
         "actually ends."
@@ -260,7 +323,8 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     temp file above is already explicitly opened as UTF-8 -- this was
     the one remaining implicit/locale-dependent step in the whole spawn
     path."""
-    argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE]
+    argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE,
+            "--json-schema", FINAL_RESULT_JSON_SCHEMA]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
     # spawned turn's environment so its prompt (CLAUDE_node_template.md's
@@ -308,7 +372,7 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     if not session_id:
         raise RuntimeError(f"claude spawn produced no session_id: {parsed!r}")
 
-    return SpawnResult(session_id=session_id, result_text=parsed.get("result"), raw=parsed)
+    return SpawnResult(session_id=session_id, result_text=_extract_message(parsed.get("result")), raw=parsed)
 
 
 def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
