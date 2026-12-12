@@ -23,6 +23,25 @@ from transports import crypto, google_client
 
 log = get_logger("transports.email_transport")
 
+# Real, costly incident, 2026-12-11/12: this function had ZERO
+# deduplication of any kind -- no _seen_ids, no external_id, nothing.
+# Its own query (`from:<peer> has:attachment`, no time bound) matches
+# the SAME already-processed email again on every single poll cycle
+# forever, since nothing about sending/reading the email changes it.
+# The moment a real peer key got configured for Ted, this re-decrypted
+# and re-enqueued his one cover-note email roughly every 30s for over
+# an hour -- 1399 duplicate queue rows, 5 of which actually completed
+# and sent 5 duplicate encrypted replies to Ted's real inbox before it
+# was caught and killed. Same bug class paul_email_transport.py's own
+# self-send-ingest-loop fix (2026-12-11) and dedup backstop (same day)
+# already closed on that transport -- this one just never got the
+# equivalent treatment, because it had never been live-tested against
+# a real configured peer key until now. Fixed the same two ways:
+# _seen_ids as a cheap same-process skip (avoids even downloading/
+# decrypting something already handled this run), external_id as the
+# persisted backstop that survives a restart.
+_seen_ids: set[str] = set()
+
 
 def _load_key(path: Path) -> bytes:
     return path.read_text().strip().encode("utf-8")
@@ -52,6 +71,15 @@ def ingest(service, node_name: str) -> int:
         for m in messages:
             detail = google_client.get_message_detail(service, m["id"])
             for att in detail["attachments"]:
+                # One Gmail message can carry multiple attachments
+                # (confirmed real: Ted's own cover-note email had two),
+                # so the dedup key must be per-ATTACHMENT, not just
+                # per-message, or a second real attachment on the same
+                # email would be wrongly skipped as "already seen."
+                dedup_id = f"{m['id']}:{att['attachment_id']}"
+                if dedup_id in _seen_ids:
+                    continue
+                _seen_ids.add(dedup_id)
                 raw = google_client.download_attachment(service, m["id"], att["attachment_id"])
                 try:
                     decrypted = crypto.decrypt_bytes(raw, key)
@@ -102,11 +130,21 @@ def ingest(service, node_name: str) -> int:
                     # size cap below implies.
                     import base64
                     payload["files"][0]["content_bytes_b64"] = base64.b64encode(decrypted).decode("ascii")
+                # external_id=dedup_id -- the persisted backstop:
+                # _seen_ids above is in-memory only and resets on every
+                # restart, which is exactly the gap that let this bug
+                # cause real damage (email_poll_loop getting killed and
+                # restarted during the incident would have started
+                # re-enqueueing from scratch even with _seen_ids fixed
+                # alone). queue_db.enqueue() already no-ops a repeat
+                # external_id, same mechanism paul_email_transport.py
+                # already relies on.
                 if env is not None:
                     queue_db.enqueue("email", peer_name, payload, guid=env["guid"],
-                                      context=env["context"], answers_ids=env["answers_ids"])
+                                      context=env["context"], answers_ids=env["answers_ids"],
+                                      external_id=dedup_id)
                 else:
-                    queue_db.enqueue("email", peer_name, payload)
+                    queue_db.enqueue("email", peer_name, payload, external_id=dedup_id)
     return processed
 
 
