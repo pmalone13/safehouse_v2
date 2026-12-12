@@ -15,7 +15,15 @@ node different from the others>
 
 You were spawned because a message arrived on this node's queue
 (email or MCP `ask()`). The message that triggered this turn --
-including its own queue id -- is described in your prompt. Produce a
+including its own queue id -- is described in your prompt. **Your
+prompt itself (built by `core/coordinator.py`'s `build_prompt()`)
+already tells you to read this file AND
+`$SAFEHOUSE_V2_ROOT/CLAUDE.md` before doing anything else, every cold
+start** -- added 2026-12-12, per Paul's direct instruction, so a fresh
+session also picks up the shared runtime's own architecture/mechanisms
+context (not just this node's own identity/instructions). Every spawn
+IS a cold start -- `spawn_claude()` never passes `--resume`, so there
+is no "already oriented" session to skip this for. Produce a
 direct, useful reply, THEN explicitly mark it done yourself (STAY-ALIVE
 PROTOCOL's Step 0, below) -- that CLI call is what actually delivers
 your answer to whoever asked. **Do not rely on whatever you happen to
