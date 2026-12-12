@@ -23,6 +23,7 @@ building the equivalent assistant-tier spawn.
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -31,7 +32,14 @@ from core.logging_setup import get_logger
 
 log = get_logger("core.aag_evaluator")
 
-CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
+# shutil.which() resolution -- same real Windows bug fixed in
+# core/coordinator.py (found live on Rufus's node, 2026-12-12):
+# subprocess.run(["claude", ...]) without shell=True doesn't resolve a
+# `claude.cmd`/`claude.ps1` wrapper (npm's install shape on Windows),
+# only a literal .exe. which() does the same PATHEXT-aware resolution
+# a real shell would, with no shell=True/injection-surface tradeoff.
+CLAUDE_BIN = shutil.which(os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")) \
+    or os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
 # Was a hardcoded 120 -- raised after Ted's own measurement on ted-v2
 # (real claude -p round trips of 90-115s for a trivial, tool-free
 # evaluation prompt, with 32-52s of that being pure CLI/account

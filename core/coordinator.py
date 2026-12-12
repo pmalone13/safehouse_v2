@@ -44,6 +44,7 @@ import calendar
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -134,7 +135,26 @@ def _extract_message(raw_result: str | None) -> str:
     return raw_result
 
 
-CLAUDE_BIN = os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
+# Real bug, found live 2026-12-12 on Rufus's node (a genuine crash,
+# not a theoretical one): subprocess.run(["claude", ...]) with the
+# default shell=False does NOT do Windows' usual PATH+PATHEXT
+# resolution the way a cmd.exe prompt or shell=True would -- it only
+# resolves a literal PE executable. Claude Code installed via npm on
+# Windows is a `claude.cmd`/`claude.ps1` wrapper, not a .exe, so this
+# failed outright with WinError 2 ("the system cannot find the file
+# specified") the first time coordinator.py actually tried to spawn a
+# turn on that node. Never reproduced on bill-v2-test purely because
+# that machine's own Claude Code install happens to resolve to a real
+# .exe on PATH (winget-installed) -- a difference in HOW Claude Code
+# was installed, not a Rufus-specific bug. Fixed with shutil.which(),
+# which performs the same PATHEXT-aware resolution a real shell would
+# (checks .exe/.cmd/.bat/.ps1 in order) without needing shell=True at
+# all -- no new shell-injection surface, argv is still passed as a
+# real list. Falls back to the bare name unresolved if which() finds
+# nothing, so the original (unhelpful on Windows, but at least
+# unchanged) error behavior is preserved rather than silently masked.
+CLAUDE_BIN = shutil.which(os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")) \
+    or os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
 PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
