@@ -290,7 +290,7 @@ def notify_terminal_failure(message_id: int, error: str, retry_count: int) -> No
               message_id, retry_count, error[:300])
 
 
-def build_prompt(msg: dict, node_name: str) -> str:
+def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = None) -> str:
     payload = msg["payload"]
     tag_note = (
         f"\nThis is a CONTROLLED TEST message (tag '{msg['tag']}', per Paul's "
@@ -299,6 +299,51 @@ def build_prompt(msg: dict, node_name: str) -> str:
         "to do that yourself.\n"
         if msg.get("tag") else ""
     )
+    # Third cold-start file, added 2026-12-12 per Paul's direct
+    # instruction (generalized from a hand-written per-node CLAUDE.md
+    # directive into real config, via core.config.NodeConfig's own
+    # legacy_project_dir field) -- a node's pre-safehouse_v2 legacy
+    # repo, if one still exists on this machine. None/absent (the
+    # default) keeps the original two-file instruction verbatim --
+    # fully backward compatible, no behavior change for an
+    # already-migrated node with nothing left to point at.
+    if legacy_project_dir is not None:
+        cold_start_instructions = (
+            "Read THREE files before doing anything else: (1) the "
+            "root CLAUDE.md in this directory (your own Projects repo -- who "
+            "you're helping, your node-specific instructions), THEN (2) "
+            "$SAFEHOUSE_V2_ROOT/CLAUDE.md (the shared safehouse_v2 runtime's "
+            "own orientation doc -- architecture, mechanisms, known issues "
+            f"across the whole system, not just this node), THEN (3) "
+            f"{legacy_project_dir}/CLAUDE.md (this node's own pre-safehouse_v2 "
+            "legacy repo -- still-relevant project/data context from before "
+            "the migration, not yet ported into your own Projects repo). "
+            "Wherever (1) and (3) disagree, (1) -- your own Projects repo -- "
+            "is authoritative. Unlike (2), which is read-only background on "
+            "the shared runtime you must NEVER write to or commit, (3) IS a "
+            "real second read/write/commit target, same as (1) -- per Paul's "
+            "direct instruction, this legacy repo (available at "
+            "$SAFEHOUSE_LEGACY_PROJECT_DIR too, for any bash command across "
+            "this whole session) gets the EXACT SAME commit-and-push "
+            "treatment as your own Projects repo; see STAY-ALIVE PROTOCOL "
+            "Step 0 below for exactly when/how. All three files, in that "
+            "order, every cold start -- not just the first one, and not "
+            "something to skip because it seems familiar."
+        )
+    else:
+        cold_start_instructions = (
+            "Read TWO files before doing anything else: (1) the "
+            "root CLAUDE.md in this directory (your own Projects repo -- who "
+            "you're helping, your node-specific instructions), THEN (2) "
+            "$SAFEHOUSE_V2_ROOT/CLAUDE.md (the shared safehouse_v2 runtime's "
+            "own orientation doc -- architecture, mechanisms, known issues "
+            "across the whole system, not just this node). (2) is read-only "
+            "background -- you must NEVER write to or commit anything under "
+            "$SAFEHOUSE_V2_ROOT, that's the shared runtime every node runs, "
+            "not yours to change. Both files, in that order, every cold "
+            "start -- not just the first one, and not something to skip "
+            "because it seems familiar."
+        )
     return (
         f"A new message has arrived on channel '{msg['channel']}' from "
         f"'{msg['source']}' (queue id {msg['id']}) for node '{node_name}'.{tag_note}\n\n"
@@ -306,14 +351,7 @@ def build_prompt(msg: dict, node_name: str) -> str:
         f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
-        "by design). Read TWO files before doing anything else: (1) the "
-        "root CLAUDE.md in this directory (your own Projects repo -- who "
-        "you're helping, your node-specific instructions), THEN (2) "
-        "$SAFEHOUSE_V2_ROOT/CLAUDE.md (the shared safehouse_v2 runtime's "
-        "own orientation doc -- architecture, mechanisms, known issues "
-        "across the whole system, not just this node). Both, in that "
-        "order, every cold start -- not just the first one, and not "
-        "something to skip because it seems familiar.\n\n"
+        f"by design). {cold_start_instructions}\n\n"
         "Once oriented, handle this message and produce a direct reply.\n\n"
         "IMPORTANT, read before replying: your reply is NOT whatever you say "
         "last in this conversation -- that old behavior proved unreliable. "
@@ -331,7 +369,7 @@ def build_prompt(msg: dict, node_name: str) -> str:
     )
 
 
-def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
+def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None) -> SpawnResult:
     """Raises RuntimeError on any failure. Prompt goes through a real
     temp file, never a CLI arg or subprocess input= pipe -- a large
     prompt piped via input= can lose the race against the CLI's own
@@ -378,6 +416,14 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
         "SAFEHOUSE_FORCED_RESTART_SECONDS": str(FORCED_RESTART_SECONDS),
         "SAFEHOUSE_SESSION_STARTED_AT": _now().isoformat(),
     }
+    # SAFEHOUSE_LEGACY_PROJECT_DIR: same reasoning as SAFEHOUSE_V2_ROOT
+    # above -- a real env var the turn can reliably reference via $VAR
+    # in a bash command across a long stay-alive session, rather than
+    # only ever appearing once in the original spawn prompt. Only set
+    # when this node actually has a legacy repo configured; absent
+    # entirely otherwise (no empty-string placeholder to misinterpret).
+    if legacy_project_dir is not None:
+        env["SAFEHOUSE_LEGACY_PROJECT_DIR"] = str(legacy_project_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
@@ -404,14 +450,16 @@ def spawn_claude(prompt: str, cwd: Path) -> SpawnResult:
     return SpawnResult(session_id=session_id, result_text=_extract_message(parsed.get("result")), raw=parsed)
 
 
-def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
+def process_one(msg: dict, node_name: str, projects_dir: Path,
+                 legacy_project_dir: Path | None = None) -> None:
     prior_retries = msg.get("retry_count", 0) or 0
     tag = msg.get("tag")
     tag_prefix = f"[tag={tag}] " if tag else ""
     log.info("%sprocessing message id=%s channel=%s source=%s prior_retries=%s",
               tag_prefix, msg["id"], msg["channel"], msg["source"], prior_retries)
     try:
-        result = spawn_claude(build_prompt(msg, node_name), cwd=projects_dir)
+        result = spawn_claude(build_prompt(msg, node_name, legacy_project_dir), cwd=projects_dir,
+                               legacy_project_dir=legacy_project_dir)
     except (subprocess.TimeoutExpired, RuntimeError) as e:
         # Real bug, found live 2026-12-11 (Rufus's own feedback message,
         # id=18, on bill-v2-test): a turn can correctly mark_done its
@@ -475,8 +523,10 @@ def process_one(msg: dict, node_name: str, projects_dir: Path) -> None:
 
 def main() -> None:
     config = load_config()
-    log.info("coordinator starting for node '%s' (poll=%ss, spawn_timeout=%ss, projects_dir=%s)",
-              config.node_name, POLL_INTERVAL_SECONDS, SPAWN_TIMEOUT_SECONDS, config.projects_dir)
+    log.info("coordinator starting for node '%s' (poll=%ss, spawn_timeout=%ss, projects_dir=%s, "
+              "legacy_project_dir=%s)",
+              config.node_name, POLL_INTERVAL_SECONDS, SPAWN_TIMEOUT_SECONDS, config.projects_dir,
+              config.legacy_project_dir)
 
     while True:
         requeued = queue_db.requeue_due_retries()
@@ -489,7 +539,7 @@ def main() -> None:
 
         msg = queue_db.claim_next(config.node_name)
         if msg is not None:
-            process_one(msg, config.node_name, config.projects_dir)
+            process_one(msg, config.node_name, config.projects_dir, config.legacy_project_dir)
             continue
 
         time.sleep(POLL_INTERVAL_SECONDS)

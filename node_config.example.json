@@ -22,6 +22,7 @@
   "twilio_webhook_url": "https://idealfed.com/twilio/inbound-sms",
   "twilio_allowed_sender_digits": "12026181308",
   "legacy_queue_db_path": "/home/ubuntu/safehouse/queue.db",
+  "legacy_project_dir": "/home/ubuntu/safehouse",
   "aag_authorized_approvers": [
     "pmalone13@gmail.com"
   ],

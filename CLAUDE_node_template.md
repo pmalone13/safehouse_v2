@@ -175,6 +175,26 @@ independently cold, context-free replies.
    because it's the only part of the BAD example that was ever a real
    answer -- everything else in the BAD example is commentary about
    this file's own machinery, which never belongs in `message`.
+
+   **Then commit and push -- added 2026-12-12, per Paul's direct
+   instruction.** If you wrote anything in this directory (your own
+   Projects repo) while handling this message, commit and push it now,
+   from this directory:
+
+       git add -A && git commit -m "<a real, specific message -- never a placeholder like 'update'>" && git push origin "$(git branch --show-current)"
+
+   Always the CURRENT branch, never create or switch branches. Skip
+   this only if there's genuinely nothing to commit. **If
+   `$SAFEHOUSE_LEGACY_PROJECT_DIR` is set** (this node has a legacy
+   repo configured, per STAY-ALIVE PROTOCOL's own "How you got
+   invoked" section above) **and you wrote anything there too, do the
+   exact same thing in THAT directory** -- `cd
+   "$SAFEHOUSE_LEGACY_PROJECT_DIR" && git add -A && git commit -m
+   "..." && git push origin "$(git branch --show-current)"`, same
+   rules, its own separate commit. **Never, under any circumstance,
+   run any git command inside `$SAFEHOUSE_V2_ROOT`** -- that's the
+   shared runtime every node runs, read-only background for you, not
+   a repo you own or commit to.
 1. Decide whether to stop. Stop now if: the sender explicitly asked you
    to stop watching, or `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
    since `$SAFEHOUSE_SESSION_STARTED_AT` (both environment variables --
@@ -198,12 +218,15 @@ independently cold, context-free replies.
    prints the claimed message as JSON (or `null` if nothing was there --
    a `has_pending` true can race with another claimer in theory, though
    in practice you're the only long-lived claimer on this node). If you
-   got a real message, handle it exactly like step 0 above -- write
-   `{"message": "..."}` to a temp file and run the same `mark_done <id>
-   --reply-file <path>` (or `mark_failed <id> --reason "..."` if it
-   genuinely can't be handled). **A non-empty reply is required by
-   mark_done itself** -- you cannot mark something done having
-   silently done nothing.
+   got a real message, handle it EXACTLY like step 0 above, including
+   the commit-and-push -- write `{"message": "..."}` to a temp file and
+   run the same `mark_done <id> --reply-file <path>` (or `mark_failed
+   <id> --reason "..."` if it genuinely can't be handled), **then
+   commit and push this directory (and `$SAFEHOUSE_LEGACY_PROJECT_DIR`
+   if set and written to) the same way, every message, not just the
+   one that originally spawned you.** A non-empty reply is required by
+   mark_done itself -- you cannot mark something done having silently
+   done nothing.
 4. Go back to step 1 and decide again. Repeat for as long as it keeps
    making sense to.
 

@@ -44,6 +44,7 @@ class NodeConfig:
     twilio_webhook_url: str | None
     twilio_allowed_sender_digits: str | None
     legacy_queue_db_path: Path | None
+    legacy_project_dir: Path | None
     email_routing_mode_path: Path
 
 
@@ -150,6 +151,22 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         # points at a DIFFERENT repo's own queue.db on the same machine.
         legacy_queue_db_path=(
             Path(raw["legacy_queue_db_path"]) if raw.get("legacy_queue_db_path") else None
+        ),
+        # A THIRD cold-start orientation file, added 2026-12-12 per
+        # Paul's direct instruction (originally hand-written into
+        # Bill's own projects/CLAUDE.md, generalized here into real
+        # config so every node gets it the same way): this node's own
+        # pre-safehouse_v2 legacy repo, if one still exists on this
+        # machine -- e.g. Ted's old `/home/ubuntu/safehouse`, Bill's
+        # old bayhouse checkout. None/absent = feature off, same
+        # "feature absent until configured" posture as
+        # legacy_queue_db_path right above -- fully backward
+        # compatible, no behavior change for an already-migrated node
+        # with nothing left to point at. Absolute path, NOT resolved
+        # relative to REPO_ROOT, same reasoning as legacy_queue_db_path:
+        # this points at a DIFFERENT repo on the same machine.
+        legacy_project_dir=(
+            Path(raw["legacy_project_dir"]) if raw.get("legacy_project_dir") else None
         ),
         # Read fresh on every poll by core.legacy_relay.email_routing_mode()
         # -- never cached here or anywhere else, so Paul can flip modes
