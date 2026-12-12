@@ -20,6 +20,13 @@ Two jobs, same shape as the peer email transport: ingest (new mail ->
 queue) and deliver_pending_replies (completed queue rows -> a real,
 plain, threaded reply -- NOT Fernet-encrypted, since this is Paul's
 own readable inbox, not an encrypted peer channel).
+
+Voice SMS notification aware (2026-12-12, see transports/voice_notification.py):
+when `query` is scoped to Google Voice's own notification sender
+(`in:inbox from:txt.voice.google.com`), this also doubles as the
+real-text channel -- extracting the actual SMS text out of Google's
+notification wrapper and gating replies to Paul's own authorized phone
+number only, replacing legacy bayhouse's text_monitor.py for this node.
 """
 import os
 import time
@@ -27,7 +34,7 @@ import time
 from core import file_storage, legacy_relay, legacy_tag, queue_db, voice_transcribe
 from core.logging_setup import get_logger
 from core.test_tag import detect
-from transports import google_client
+from transports import google_client, voice_notification
 
 log = get_logger("transports.paul_email_transport")
 
@@ -90,6 +97,30 @@ def ingest(service, config, query: str = "in:inbox") -> int:
                       "-- this node's own outbound reply, not new inbound traffic",
                       detail["sender"], detail["subject"], message_id)
             continue
+
+        # Voice SMS notification handling, added 2026-12-12 -- cutting
+        # this node over as the sole poller for Paul's real texts,
+        # replacing legacy bayhouse's text_monitor.py in the same
+        # change. A Voice notification's real SMS text is wrapped in
+        # Google's own boilerplate, and the real sender's phone number
+        # only ever appears in the Subject line, never From (From is
+        # always the txt.voice.google.com relay address for that one
+        # conversation -- still the correct reply-to address, unchanged
+        # below). Unlike every other message this transport handles
+        # (ANY sender, by design), an unauthorized sender here is
+        # skipped outright with no queue entry at all: a real text can
+        # arrive from anyone who has Paul's number, and only Paul
+        # himself should ever get a reply synthesized and sent back as
+        # his own texts.
+        if voice_notification.is_voice_notification(detail):
+            sender_phone = voice_notification.extract_sender_phone(detail["subject"])
+            if not voice_notification.is_authorized(sender_phone):
+                _seen_ids.add(message_id)
+                log.info("skipped text from unauthorized/unknown phone=%r subject=%r message_id=%s",
+                          sender_phone, detail["subject"], message_id)
+                continue
+            detail = dict(detail)
+            detail["body_text"] = voice_notification.extract_sms_text(detail["body_text"])
 
         # LEGACY relay check -- added 2026-12-07, Ted' as the new sole
         # poller/primary. Runs BEFORE the TEST<TAG> handling below and
