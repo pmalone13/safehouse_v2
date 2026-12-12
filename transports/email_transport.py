@@ -99,8 +99,8 @@ def ingest(service, node_name: str) -> int:
             seeded_count = 0
             for m in messages:
                 detail = google_client.get_message_detail(service, m["id"])
-                for att in detail["attachments"]:
-                    _seen_ids.add(f"{m['id']}:{att['attachment_id']}")
+                for idx in range(len(detail["attachments"])):
+                    _seen_ids.add(f"{m['id']}:{idx}")
                     seeded_count += 1
             _seeded_peers.add(peer_name)
             log.info("seeded baseline for peer %r with %s existing attachment(s) -- "
@@ -109,13 +109,34 @@ def ingest(service, node_name: str) -> int:
 
         for m in messages:
             detail = google_client.get_message_detail(service, m["id"])
-            for att in detail["attachments"]:
+            for idx, att in enumerate(detail["attachments"]):
                 # One Gmail message can carry multiple attachments
                 # (confirmed real: Ted's own cover-note email had two),
                 # so the dedup key must be per-ATTACHMENT, not just
                 # per-message, or a second real attachment on the same
                 # email would be wrongly skipped as "already seen."
-                dedup_id = f"{m['id']}:{att['attachment_id']}"
+                #
+                # Real bug, found live 2026-12-11/12 testing THIS SAME
+                # fix: Gmail's own attachmentId is NOT stable across
+                # repeated messages.get() calls for the identical
+                # message -- confirmed empirically (two consecutive
+                # calls for the same message returned two completely
+                # different attachmentId strings each time). The
+                # original version of this dedup key included
+                # attachment_id directly, which meant it was never
+                # actually the same value twice -- every "dedup" check
+                # silently failed, and the entire fix above (both the
+                # per-message _seen_ids/external_id layer AND the
+                # per-peer baseline-seeding layer) was ineffective
+                # despite passing an isolated unit test, because that
+                # test mocked attachment_id as a fixed string and never
+                # exercised the real API's actual instability. Fixed by
+                # keying on the attachment's INDEX within this message
+                # instead (stable -- MIME part ordering doesn't change
+                # between fetches of the same message), used ONLY for
+                # dedup; the real, freshly-fetched attachment_id is
+                # still what's passed to download_attachment() below.
+                dedup_id = f"{m['id']}:{idx}"
                 if dedup_id in _seen_ids:
                     continue
                 _seen_ids.add(dedup_id)
