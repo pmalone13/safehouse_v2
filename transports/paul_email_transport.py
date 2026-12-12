@@ -24,7 +24,7 @@ own readable inbox, not an encrypted peer channel).
 import os
 import time
 
-from core import legacy_relay, legacy_tag, queue_db
+from core import file_storage, legacy_relay, legacy_tag, queue_db, voice_transcribe
 from core.logging_setup import get_logger
 from core.test_tag import detect
 from transports import google_client
@@ -125,11 +125,56 @@ def ingest(service, config, query: str = "in:inbox") -> int:
         # delivered_to, not body text).
         tagged = detect(detail["body_text"], detail.get("delivered_to"))
         tag, remaining_body = tagged if tagged else (None, detail["body_text"])
+
+        # Attachment handling, added 2026-12-12 per Paul's direct
+        # instruction ("the messaging engine needs to handle files for
+        # normal storage and for reviewing... if the inbound receives a
+        # single file that is audio, it should convert to text and
+        # handle as normal"). Previously this function captured NO
+        # attachments at all -- payload["files"] was hardcoded to [].
+        attachments = detail.get("attachments", [])
+        files_meta = []
+        if len(attachments) == 1 and voice_transcribe.is_audio(
+                attachments[0].get("mime_type"), attachments[0]["filename"]):
+            att = attachments[0]
+            raw = google_client.download_attachment(service, message_id, att["attachment_id"])
+            stored_path = file_storage.save(CHANNEL, detail["sender"], att["filename"], raw)
+            try:
+                transcript = voice_transcribe.transcribe(raw, att["filename"])
+            except RuntimeError as exc:
+                log.warning("message_id=%s: audio transcription failed: %s -- handled as a plain file instead",
+                            message_id, exc)
+                transcript = ""
+            if transcript:
+                # The transcript BECOMES the message text, same as a
+                # typed one -- merged with any real body text rather
+                # than discarded, in case Paul also typed a short note
+                # alongside the voice memo.
+                remaining_body = (f"{remaining_body}\n\n[Voice message transcript]: {transcript}"
+                                  if remaining_body.strip() else transcript)
+                log.info("message_id=%s: transcribed audio attachment %r to %s char(s) of text",
+                          message_id, att["filename"], len(transcript))
+            else:
+                log.info("message_id=%s: audio attachment %r transcribed to empty text -- "
+                          "stored as a plain file instead", message_id, att["filename"])
+                files_meta.append({"filename": att["filename"], "stored_path": stored_path,
+                                    "mime_type": att.get("mime_type")})
+        else:
+            for att in attachments:
+                try:
+                    raw = google_client.download_attachment(service, message_id, att["attachment_id"])
+                    stored_path = file_storage.save(CHANNEL, detail["sender"], att["filename"], raw)
+                    files_meta.append({"filename": att["filename"], "stored_path": stored_path,
+                                        "mime_type": att.get("mime_type")})
+                except Exception as exc:
+                    log.warning("message_id=%s: failed to download/store attachment %r: %s",
+                                message_id, att.get("filename"), exc)
+
         text = f"Subject: {detail['subject']}\n\n{remaining_body}" if detail["subject"] else remaining_body
 
         payload = {
             "text": text,
-            "files": [],
+            "files": files_meta,
             "subject": detail["subject"],
             "thread_id": detail["thread_id"],
             "in_reply_to_header": detail["message_id_header"],

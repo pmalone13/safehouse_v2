@@ -14,7 +14,7 @@ ask() tool does:
 """
 from pathlib import Path
 
-from core import envelope, queue_db
+from core import envelope, file_storage, queue_db, voice_transcribe
 from core.commands import parse
 from core.config import load_peers
 from core.dispatch import handle as handle_fixed_command
@@ -151,6 +151,34 @@ def ingest(service, node_name: str) -> int:
                 except UnicodeDecodeError:
                     text = None  # a real file, not text
 
+                # Single-audio-file handling, added 2026-12-12 per
+                # Paul's direct instruction ("port to the general
+                # system... if the inbound receives a single file that
+                # is audio, it should convert to text and handle as
+                # normal"). "Single" here means this message's ONLY
+                # attachment -- a message with several attachments
+                # still enqueues each one separately below, unchanged,
+                # since there's no one message to merge a transcript
+                # into in that case. stored_path is captured once here
+                # (file_storage.save() never runs twice for the same
+                # attachment) and reused below if transcription doesn't
+                # pan out.
+                stored_path = None
+                if text is None:
+                    stored_path = file_storage.save("email", peer_name, att["filename"], decrypted)
+                    if len(detail["attachments"]) == 1 and \
+                            voice_transcribe.is_audio(att.get("mime_type"), att["filename"]):
+                        try:
+                            transcript = voice_transcribe.transcribe(decrypted, att["filename"])
+                        except RuntimeError as exc:
+                            log.warning("peer %r attachment %r: audio transcription failed: %s -- "
+                                        "handled as a plain file instead", peer_name, att["filename"], exc)
+                            transcript = ""
+                        if transcript:
+                            text = transcript
+                            log.info("peer %r: transcribed audio attachment %r to %s char(s) of text",
+                                      peer_name, att["filename"], len(transcript))
+
                 processed += 1
                 env = None
                 if text is not None:
@@ -177,19 +205,22 @@ def ingest(service, node_name: str) -> int:
                         continue
                     payload = {"peer": peer_name, "text": message_text, "files": []}
                 else:
+                    # Durable storage, changed 2026-12-12 per Paul's
+                    # direct instruction ("the messaging engine needs to
+                    # handle files for normal storage and for
+                    # reviewing") -- previously the raw bytes only ever
+                    # lived as base64 buried in this queue row's own
+                    # payload, never a real independently-reviewable
+                    # file. stored_path was already captured above
+                    # (file_storage.save() runs once per attachment,
+                    # audio or not); the handling turn can Read it
+                    # directly from disk instead of needing to decode
+                    # base64 itself.
                     payload = {
                         "peer": peer_name, "text": f"File received: {att['filename']}",
-                        "files": [{"filename": att["filename"], "content_bytes_b64": None}],
+                        "files": [{"filename": att["filename"], "stored_path": stored_path,
+                                    "mime_type": att.get("mime_type")}],
                     }
-                    # The raw decrypted bytes are the real file content --
-                    # stored in the queue payload as base64 so the
-                    # coordinator's spawn can see the filename; actually
-                    # writing it to disk is left to the handling turn via
-                    # its own Write tool, same "parent never touches the
-                    # bytes itself beyond this point" posture as the file
-                    # size cap below implies.
-                    import base64
-                    payload["files"][0]["content_bytes_b64"] = base64.b64encode(decrypted).decode("ascii")
                 # external_id=dedup_id -- the persisted backstop:
                 # _seen_ids above is in-memory only and resets on every
                 # restart, which is exactly the gap that let this bug

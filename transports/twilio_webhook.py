@@ -60,15 +60,22 @@ never trigger Twilio to call this webhook back. The email self-send
 loop this guards against on the email side structurally can't happen
 on this one.
 
-**Known, accepted gap, scoped out of this pass deliberately**: legacy's
-own twilio_webhook.py also downloads and transcribes audio MMS
-attachments (voice_transcribe.py, faster-whisper) before enqueueing.
-That dependency is NOT ported here -- pulling in a CPU-only
-speech-to-text model is a real new dependency this fix shouldn't add
-unreviewed. A voice message (or any other MMS media) arriving here
-today is simply acknowledged and not enqueued (same as a non-audio MMS
-already was on legacy) -- text-only for now, flagged here rather than
-silently handled. Revisit if this actually comes up in practice.
+**Audio MMS now handled, added 2026-12-12 per Paul's direct
+instruction** ("port to the general system... if the inbound receives
+a single file that is audio, it should convert to text and handle as
+normal"): if there's no text body and exactly one media attachment,
+and that attachment looks like audio (`core/voice_transcribe.py`'s
+`is_audio()`, MIME type then filename extension), it's downloaded from
+Twilio (Basic-Auth'd with the Account SID + the same Auth Token
+already loaded for signature verification -- Twilio media URLs require
+real account credentials, not just a request to the right URL),
+transcribed, and the transcript becomes `body` -- falling straight
+through into the EXACT SAME TEST-tag/legacy-relay/enqueue path a typed
+text message already goes through below. The raw audio bytes are also
+saved via `core/file_storage.py` for later review. More than one media
+attachment, or a non-audio one, is still acknowledged and not enqueued
+-- multi-attachment handling wasn't asked for and isn't guessed at
+here.
 
 Reply delivery is a SEPARATE process (scripts/twilio_poll_loop.py) --
 this module only ever handles the inbound half. Same "separate
@@ -82,13 +89,16 @@ reply delivery or vice versa).
 import base64
 import hashlib
 import hmac
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from core import legacy_relay, legacy_tag, queue_db
+from core import file_storage, legacy_relay, legacy_tag, queue_db, voice_transcribe
 from core.config import load_config
 from core.logging_setup import get_logger
 from core.test_tag import detect
+from transports.twilio_client import _load_account_config
 
 log = get_logger("transports.twilio_webhook")
 
@@ -102,6 +112,17 @@ def _digits(s: str) -> str:
 
 def _load_auth_token(config) -> str:
     return config.twilio_auth_token_path.read_text(encoding="utf-8").strip()
+
+
+def _download_media(media_url: str, account_sid: str, auth_token: str) -> bytes:
+    """Twilio media URLs require real account credentials (Basic Auth,
+    Account SID + the classic Auth Token) -- unlike a message's text
+    fields, a media URL isn't itself proof of anything; Twilio won't
+    serve the bytes without authenticating as the account."""
+    creds = base64.b64encode(f"{account_sid}:{auth_token}".encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(media_url, headers={"Authorization": f"Basic {creds}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
 
 
 def _valid_signature(auth_token: str, url: str, params: dict, header_sig: str) -> bool:
@@ -166,14 +187,50 @@ class Handler(BaseHTTPRequestHandler):
         body = params.get("Body", "").strip()
         num_media = int(params.get("NumMedia", "0") or "0")
         if not body:
-            if num_media:
+            if num_media == 1:
+                media_url = params.get("MediaUrl0", "")
+                content_type = params.get("MediaContentType0", "")
+                filename_hint = media_url.rsplit("/", 1)[-1] or "voice"
+                if not voice_transcribe.is_audio(content_type, filename_hint):
+                    log.info("inbound SMS sid=%s has one non-audio media attachment "
+                              "(content_type=%r) -- not enqueued", message_sid, content_type)
+                    self._twiml()
+                    return
+                try:
+                    account_sid = _load_account_config(config)["TWILIO_ACCOUNT_SID"]
+                    media_bytes = _download_media(media_url, account_sid, auth_token)
+                except Exception as exc:
+                    log.warning("inbound SMS sid=%s: failed to download audio media: %s -- not enqueued",
+                                message_sid, exc)
+                    self._twiml()
+                    return
+                file_storage.save(CHANNEL, from_number, filename_hint, media_bytes)
+                try:
+                    transcript = voice_transcribe.transcribe(media_bytes, filename_hint)
+                except RuntimeError as exc:
+                    log.warning("inbound SMS sid=%s: audio transcription failed: %s -- not enqueued",
+                                message_sid, exc)
+                    self._twiml()
+                    return
+                if not transcript:
+                    log.info("inbound SMS sid=%s: audio transcribed to empty text -- not enqueued", message_sid)
+                    self._twiml()
+                    return
+                log.info("inbound SMS sid=%s: transcribed audio to %s char(s) of text", message_sid, len(transcript))
+                body = transcript
+                # Falls through below -- `body` is now the transcript,
+                # handled through the EXACT SAME TEST-tag/legacy-relay/
+                # enqueue path a typed text message already uses.
+            elif num_media:
                 log.info("inbound SMS sid=%s has %s media attachment(s) and no text body -- "
-                          "media is not handled yet (see this module's own docstring), not enqueued",
+                          "more than one attachment isn't handled, not enqueued",
                           message_sid, num_media)
+                self._twiml()
+                return
             else:
                 log.info("inbound SMS sid=%s had no usable text -- not enqueued", message_sid)
-            self._twiml()
-            return
+                self._twiml()
+                return
 
         if config.legacy_queue_db_path is not None:
             mode = legacy_relay.email_routing_mode(config.email_routing_mode_path)

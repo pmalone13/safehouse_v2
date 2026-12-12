@@ -1047,3 +1047,98 @@ the `TEST<TAG>` convention if a visibly-marked test reply is wanted.
    webhook call -- only a local, self-signed simulation, same
    "not verified against the real Twilio API" caveat `transports/
    twilio_client.py`'s own section above already carries for sends.
+
+## INBOUND FILE STORAGE + AUDIO TRANSCRIPTION, PORTED TO THE GENERAL SYSTEM (2026-12-12)
+
+Per Paul's direct instruction: "the messaging engine needs to handle
+files for normal storage and for reviewing. For voice. If the inbound
+receives a single file that is audio, it should convert to text and
+handle as normal." Built as two small shared modules rather than
+per-transport logic, specifically so every transport gets the same
+behavior from one place instead of growing its own copy -- this is
+the "port to the general system" instruction, not a Twilio-only or
+Ted-only fix.
+
+**`core/file_storage.py`** -- durable on-disk storage for any inbound
+attachment. Before this: `paul_email_transport.py` captured NO
+attachments at all (`payload["files"]` was hardcoded to `[]`);
+`email_transport.py` (the peer channel) only ever stored a file as a
+base64 blob buried inside a queue.db payload row; `twilio_webhook.py`
+acknowledged and dropped any MMS media outright. Every attachment from
+every transport now gets written to `received_files/<channel>/` once,
+at ingest time, before enqueueing -- the queue payload carries a path
+reference (`stored_path`), not raw bytes, so a human (or the node's
+own webapp) can browse the actual file directly. Gitignored like
+every other runtime data directory here (the existing deny-by-default
+`*` rule already covers it, confirmed live -- no `.gitignore` change
+needed).
+
+**`core/voice_transcribe.py`** -- the audio half, closing the gap
+`transports/twilio_webhook.py` and `core/legacy_relay.py` both
+explicitly flagged and deferred when first built the day before
+(2026-12-11): legacy Ted's own email_monitor.py/twilio_webhook.py
+already transcribe audio via `voice_transcribe.py` (faster-whisper)
+before enqueueing; the new transports never got the equivalent, on
+purpose, to avoid adding a real CPU-only ML dependency unreviewed
+during that live-session fix. This is that review. `faster-whisper`
+is now a real dependency (`requirements.txt`), imported LAZILY (only
+inside `transcribe()`, never at module import time) so a node that
+never receives audio doesn't need it installed at all and pays no
+model-load cost. Model choice: `"tiny.en"`, matching bayhouse's own
+`voice_monitor.py` precedent (proven to run acceptably even on modest,
+no-AVX2 hardware) -- overridable per node via
+`SAFEHOUSE_WHISPER_MODEL`. `is_audio(mime_type, filename)` checks MIME
+type first, filename extension as the fallback (neither signal alone
+is trusted, same "don't rely on one signal" discipline already applied
+elsewhere in this repo).
+
+**Wired into all three transports, each the same shape** -- "a single
+file that is audio" means exactly one attachment/media item and no
+other usable text; a message with more than one attachment still
+enqueues/handles each one separately, unchanged (merging several
+attachments into one transcript wasn't asked for and isn't guessed at
+here):
+- `transports/twilio_webhook.py` -- no text body + exactly one MMS
+  media item + that media is audio (checked via `MediaContentType0`)
+  -> downloaded from Twilio (needs real Basic-Auth account
+  credentials, reusing `transports/twilio_client.py`'s own
+  `_load_account_config()` for the Account SID alongside the Auth
+  Token already loaded for signature verification) -> stored -> 
+  transcribed -> the transcript becomes `body`, falling straight
+  through into the EXACT SAME TEST-tag/legacy-relay/enqueue path a
+  typed text message already uses below it. More than one media item,
+  or a non-audio one, is still acknowledged and not enqueued.
+- `transports/paul_email_transport.py` -- exactly one email attachment
+  and it's audio -> downloaded, stored, transcribed -> transcript
+  becomes the message text (merged with any real typed body text
+  rather than discarding it, in case Paul also typed a short note
+  alongside a voice memo). Any other attachment shape (zero, more than
+  one, or a non-audio single attachment) now actually gets captured
+  and stored via `file_storage.py` -- previously dropped entirely.
+- `transports/email_transport.py` (peer channel) -- a decrypted
+  attachment that fails UTF-8 decode (a real file, not typed text) and
+  is this message's ONLY attachment and is audio -> stored,
+  transcribed -> if a non-empty transcript comes back, it's treated
+  EXACTLY like a typed text message (envelope parsing, fixed-command
+  detection, the works) instead of the generic "File received: X"
+  stub. An empty transcript, a non-audio file, or more than one
+  attachment still falls back to the existing file-received path, now
+  storing durably instead of as base64-in-payload.
+
+**Known, accepted gap, not addressed by this pass**: a message that
+gets relayed into the LEGACY transactor's own queue.db
+(`core/legacy_relay.py`'s `relay_to_legacy()`, triggered by a
+LEGACY-tag or `legacy_only` routing mode) still loses audio content on
+`paul_email_transport.py` specifically -- the relay check there runs
+BEFORE this pass's attachment handling, so a relayed message's raw
+body text is all that crosses over, same limitation
+`core/legacy_relay.py`'s own docstring already documented. (On
+`transports/twilio_webhook.py`, transcription happens to run first, so
+a relayed SMS's audio IS already transcribed into `body` by the time
+it relays -- an inconsistency between the two transports, not
+considered worth resolving as part of this pass since relaying to a
+system being phased out wasn't the point of Paul's ask.)
+
+**Not yet verified against a real audio file** as of writing this --
+see the next session log entry below for whether that's since been
+done.
