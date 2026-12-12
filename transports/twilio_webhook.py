@@ -133,7 +133,16 @@ def _valid_signature(auth_token: str, url: str, params: dict, header_sig: str) -
 
 
 def _parse_form(raw: bytes) -> dict:
-    parsed = parse_qs(raw.decode("utf-8"))
+    # keep_blank_values=True is load-bearing: Twilio's signature covers
+    # every param it sent, blank or not (e.g. ToZip="" is common), and
+    # the default parse_qs() silently drops blank-valued keys -- which
+    # desyncs the signature computed here from the one Twilio computed,
+    # even though auth token and URL both match exactly. Flask's
+    # request.form (what legacy's twilio_webhook.py uses) keeps blanks
+    # by default, which is why this only broke on the stdlib port.
+    # Found live 2026-12-12 on ted-v2: this was rejecting 100% of real
+    # inbound SMS with a 403 despite correct credentials, until fixed.
+    parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
     return {k: v[0] for k, v in parsed.items()}
 
 
