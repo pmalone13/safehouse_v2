@@ -23,24 +23,43 @@ from transports import crypto, google_client
 
 log = get_logger("transports.email_transport")
 
-# Real, costly incident, 2026-12-11/12: this function had ZERO
-# deduplication of any kind -- no _seen_ids, no external_id, nothing.
-# Its own query (`from:<peer> has:attachment`, no time bound) matches
-# the SAME already-processed email again on every single poll cycle
-# forever, since nothing about sending/reading the email changes it.
-# The moment a real peer key got configured for Ted, this re-decrypted
-# and re-enqueued his one cover-note email roughly every 30s for over
-# an hour -- 1399 duplicate queue rows, 5 of which actually completed
-# and sent 5 duplicate encrypted replies to Ted's real inbox before it
-# was caught and killed. Same bug class paul_email_transport.py's own
-# self-send-ingest-loop fix (2026-12-11) and dedup backstop (same day)
-# already closed on that transport -- this one just never got the
-# equivalent treatment, because it had never been live-tested against
-# a real configured peer key until now. Fixed the same two ways:
-# _seen_ids as a cheap same-process skip (avoids even downloading/
-# decrypting something already handled this run), external_id as the
-# persisted backstop that survives a restart.
+# Real, costly incident, 2026-12-11/12, TWO layers deep:
+#
+# Layer 1 (fixed first): this function had ZERO deduplication of any
+# kind -- no _seen_ids, no external_id, nothing. Its own query
+# (`from:<peer> has:attachment`, no time bound) matches the SAME
+# already-processed email again on every single poll cycle forever,
+# since nothing about sending/reading the email changes it. The moment
+# a real peer key got configured for Ted, this re-decrypted and
+# re-enqueued his one cover-note email roughly every 30s for over an
+# hour -- 1399 duplicate queue rows, 5 of which actually completed and
+# sent 5 duplicate encrypted replies to Ted's real inbox before it was
+# caught and killed. Fixed with _seen_ids (cheap same-process skip)
+# plus external_id (persisted backstop surviving a restart) -- same
+# two-layer fix paul_email_transport.py's own self-send-loop/dedup
+# fixes already used, applied here for the first time since this
+# transport had never been live-tested against a real configured peer
+# key before.
+#
+# Layer 2 (found testing layer 1's own fix, same incident): fixing
+# per-message dedup was NOT enough on its own. The very next restart
+# re-enqueued a FRESH batch of ~30 more messages -- not the same cover
+# note repeating, but genuinely distinct, OLDER emails from Ted's real
+# multi-week history with psmalone13@gmail.com, all now decrypting
+# successfully for the first time now that the key exists. This
+# function had no concept of "ignore whatever already existed before
+# this node started" at all -- paul_email_transport.py's own _seeded
+# baseline-capture step (added at its very first build) is exactly the
+# missing piece; this transport simply never got it, because every
+# previous poll against a real peer key either failed outright (no key
+# configured) or, during the live incident, only ever re-matched the
+# SAME one recent email, never surfacing how large the real backlog
+# problem was. Fixed per-PEER (not once globally) so a peer whose key
+# gets configured later, while this process keeps running -- exactly
+# what happened here -- gets its own backlog seeded on first encounter,
+# not just at process startup.
 _seen_ids: set[str] = set()
+_seeded_peers: set[str] = set()
 
 
 def _load_key(path: Path) -> bytes:
@@ -68,6 +87,26 @@ def ingest(service, node_name: str) -> int:
         messages = google_client.list_new_messages(
             service, query=f"from:{peer.email_address} has:attachment", max_results=10
         )
+
+        if peer_name not in _seeded_peers:
+            # First time THIS peer's key has been usable -- mark every
+            # currently-matching message+attachment as already-seen
+            # WITHOUT decrypting or enqueueing any of it, so this
+            # node's first real poll never replays a peer's entire
+            # pre-existing mailbox history as if it were brand new.
+            # Deliberately per-peer, not a single process-wide flag --
+            # see this module's own incident note above.
+            seeded_count = 0
+            for m in messages:
+                detail = google_client.get_message_detail(service, m["id"])
+                for att in detail["attachments"]:
+                    _seen_ids.add(f"{m['id']}:{att['attachment_id']}")
+                    seeded_count += 1
+            _seeded_peers.add(peer_name)
+            log.info("seeded baseline for peer %r with %s existing attachment(s) -- "
+                      "none of these will be enqueued", peer_name, seeded_count)
+            continue
+
         for m in messages:
             detail = google_client.get_message_detail(service, m["id"])
             for att in detail["attachments"]:
