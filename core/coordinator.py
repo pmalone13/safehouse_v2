@@ -415,6 +415,13 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
         "SAFEHOUSE_IDLE_WINDOW_SECONDS": str(IDLE_WINDOW_SECONDS),
         "SAFEHOUSE_FORCED_RESTART_SECONDS": str(FORCED_RESTART_SECONDS),
         "SAFEHOUSE_SESSION_STARTED_AT": _now().isoformat(),
+        # scripts/shpid_cli.py's `whoami` walks this process's own
+        # ancestry looking for the real OS process running CLAUDE_BIN --
+        # it needs the exact resolved path we ourselves launched (not a
+        # bare "claude" name to re-search PATH for), since that's the
+        # one value guaranteed to match the actual running executable's
+        # path as the OS reports it.
+        "SAFEHOUSE_CLAUDE_BIN_RESOLVED": str(Path(CLAUDE_BIN).resolve()) if os.path.exists(CLAUDE_BIN) else CLAUDE_BIN,
     }
     # SAFEHOUSE_LEGACY_PROJECT_DIR: same reasoning as SAFEHOUSE_V2_ROOT
     # above -- a real env var the turn can reliably reference via $VAR

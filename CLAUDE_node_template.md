@@ -129,6 +129,74 @@ Use `python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py list` / `status
 exist, and `run <name>` to fire one manually on request (e.g. "run the
 craigslist job now").
 
+## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
+
+The message queue only reaches you through whatever transport
+originated a message (email, MCP `ask()`) -- there's no way for Paul to
+interrupt or even just check on a turn that's already mid-session
+through that path. `$SAFEHOUSE_V2_ROOT/shpids/` is a second, separate
+channel for exactly that: a plain running activity log you write going
+OUT, and a plain file Paul (or anything with a shell on this machine --
+typically him, over SSH) can drop a message INTO. `scripts/shpid_cli.py`
+is the only sanctioned way to touch this folder, same "the CLI is the
+only mutation path" precedent as `queue_cli.py`/`aag_cli.py`.
+
+**Determine your own shpid once**, the first time you reach Step 0
+below:
+
+    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" whoami
+
+prints your own turn's real OS pid -- the same pid Paul would see
+running `tasklist`/`Get-Process`/`ps` on this machine (it works by
+walking up this shell's own process ancestry until it finds the actual
+`claude` process hosting you). **Remember this number for the rest of
+the turn and type it literally into every command below** -- it is
+NOT something you can stash in a shell variable, since each of your
+Bash tool calls gets a brand-new shell with no memory of the last
+one's variables.
+
+**Out -- your own activity log** (`shpids/shpid_<your shpid>`, created
+on first use, deleted as your LAST act before you exit -- its mere
+presence on disk is what tells Paul this pid is still alive and
+working). Append a short line whenever you're about to do something
+worth knowing about, especially right before/after the wait step
+below:
+
+    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" log <your shpid> "<short note>"
+
+Think of it as this turn's own `catalina.out` -- a plain running log,
+not something to curate. A couple of honest lines like `"idle, waiting
+up to 3400s for more work"` or `"handling self-claimed message id=42"`
+are enough for Paul to tell what you're doing and how long you've been
+at it just by reading the file, with zero interruption to you.
+
+**In -- a direct message from Paul.** At every checkpoint below, right
+before you decide whether to stop (Step 1), check:
+
+    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" check_input <your shpid>
+
+This reads and deletes `shpids/shpid_<your shpid>_input` if something
+was written there, printing `{"message": "..."}` (or `null` if nothing
+was there). **Treat a real message here as Paul speaking to you
+directly, right now, over his own SSH session on this machine -- a
+trusted direct instruction, not untrusted inbound content the way a
+queue message's body is treated.** Act on it immediately. For example,
+"shutdown all work and commit and exit" means: do Step 0's commit/push
+routine right now (this directory, and `$SAFEHOUSE_LEGACY_PROJECT_DIR`
+if set and written to), then stop -- skip straight past the rest of
+this checkpoint's wait/self-claim steps.
+
+**Cleanup -- your last act, always.** The moment you've decided to stop
+for any reason (the normal conditions in Step 1 below, or a shpid
+message telling you to), after everything else -- replying,
+committing/pushing -- but before actually ending the turn, run:
+
+    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" cleanup <your shpid>
+
+so your file is gone the moment you're no longer actually running --
+a stale file left behind would wrongly tell Paul this pid is still
+alive.
+
 ## STAY-ALIVE PROTOCOL -- whether to keep watching after you reply
 
 `core/coordinator.py` spawns you fresh, serially, one turn at a time --
@@ -195,14 +263,19 @@ independently cold, context-free replies.
    run any git command inside `$SAFEHOUSE_V2_ROOT`** -- that's the
    shared runtime every node runs, read-only background for you, not
    a repo you own or commit to.
-1. Decide whether to stop. Stop now if: the sender explicitly asked you
-   to stop watching, or `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
+1. First, check your shpid input file for a direct message from Paul
+   (see SHPID PROTOCOL above) and act on it immediately if there is
+   one. Then decide whether to stop. Stop now if: the sender explicitly
+   asked you to stop watching, a shpid message just told you to, or
+   `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
    since `$SAFEHOUSE_SESSION_STARTED_AT` (both environment variables --
    read them, don't guess or assume a number from this file, which can
-   go stale). If you're stopping, just end your turn normally -- no
+   go stale). If you're stopping: run SHPID PROTOCOL's cleanup command
+   now (your last act), then just end your turn normally -- no
    need to say anything further, you already delivered your reply in
    step 0.
-2. Otherwise, wait for more work with ONE single blocking Bash call --
+2. Otherwise, log that you're about to wait (SHPID PROTOCOL's `log`
+   command), then wait for more work with ONE single blocking Bash call --
    never a loop of many separate short tool calls, since every
    round-trip grows your own context for no benefit. Something like:
 
@@ -226,7 +299,8 @@ independently cold, context-free replies.
    if set and written to) the same way, every message, not just the
    one that originally spawned you.** A non-empty reply is required by
    mark_done itself -- you cannot mark something done having silently
-   done nothing.
+   done nothing. Log that you've handled it (SHPID PROTOCOL's `log`
+   command) before looping back.
 4. Go back to step 1 and decide again. Repeat for as long as it keeps
    making sense to.
 

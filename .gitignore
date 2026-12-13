@@ -20,6 +20,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 logs/
+shpids/
 node_config.json
 peers.json
 
