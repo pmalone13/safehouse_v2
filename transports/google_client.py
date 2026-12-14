@@ -32,7 +32,22 @@ SCOPES = [
 def get_client(client_secret_path: Path, token_path: Path):
     creds = None
     if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        # Deliberately NOT Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        # -- found live 2026-12-13 (Ted, redeploying the gmail.modify
+        # widening onto ted-v2): passing SCOPES here is a HARD OVERRIDE
+        # of what the loaded credentials ask Google for on their NEXT
+        # refresh, not just a hint -- so the moment SCOPES widens (as it
+        # just did, to add gmail.modify), the very next token refresh
+        # asks Google for a scope the existing refresh_token was never
+        # actually granted, and fails with a hard invalid_scope
+        # RefreshError instead of the soft per-call 403 this was
+        # designed around (took down email_poll_loop and
+        # paul_email_transport on Ted's first redeploy). Omitting the
+        # scopes argument falls back to whatever's actually embedded in
+        # the token file -- the real granted scope -- so a SCOPES
+        # widening only takes effect through a genuine new consent flow
+        # (authorize_once.py), never silently via a refresh.
+        creds = Credentials.from_authorized_user_file(str(token_path))
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
@@ -49,14 +64,25 @@ def list_new_messages(service, query: str, max_results: int = 25) -> list:
 
 
 # Per-process cache: label NAME -> Gmail's own label ID. A label's id
-# never changes for the life of the account, so one lookup/create per
-# name per process is enough -- never re-fetched on every single
-# add_label() call, which would otherwise mean one extra API round
-# trip per message handled.
+# never changes for the life of the account, so one lookup per name per
+# process is enough -- never re-fetched on every single
+# move_message_label() call, which would otherwise mean one extra API
+# round trip per message handled.
 _label_id_cache: dict[str, str] = {}
 
 
-def _get_or_create_label_id(service, name: str) -> str:
+def get_label_id(service, name: str) -> str | None:
+    """Lookup only -- returns None if `name` isn't an existing label,
+    rather than creating it. Generalized 2026-12-13 from an earlier
+    billinbox-specific create-if-missing version, per Ted's change
+    request (his own node needed the identical pair for "tedinbox" and
+    built it config-driven rather than hardcoded): every label this
+    mechanism references (a node's source label, applied by a Gmail
+    filter Paul manages himself; its processed label, which Paul also
+    creates by hand ahead of time) is expected to already exist --
+    resolving a name that doesn't exist yet should surface as "this
+    node's label config is wrong," not silently fabricate a new label
+    no filter will ever route mail into."""
     if name in _label_id_cache:
         return _label_id_cache[name]
     resp = service.users().labels().list(userId="me").execute()
@@ -64,26 +90,25 @@ def _get_or_create_label_id(service, name: str) -> str:
         if label["name"] == name:
             _label_id_cache[name] = label["id"]
             return label["id"]
-    # Not found -- create it. Gmail's own UI renders a "/" in a label
-    # name as nested (e.g. "billinbox/done" shows nested under
-    # "billinbox"), but the API treats it as a perfectly ordinary flat
-    # label name underneath -- no separate "create the parent first"
-    # step needed, and this never tries to create "billinbox" itself
-    # (that one's expected to already exist, applied by a Gmail filter
-    # Paul manages himself, never by this code).
-    created = service.users().labels().create(
-        userId="me",
-        body={"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
-    ).execute()
-    _label_id_cache[name] = created["id"]
-    return created["id"]
+    return None
 
 
-def add_label(service, message_id: str, label_name: str) -> None:
-    label_id = _get_or_create_label_id(service, label_name)
-    service.users().messages().modify(
-        userId="me", id=message_id, body={"addLabelIds": [label_id]}
-    ).execute()
+def move_message_label(service, message_id: str, remove_label_id: str | None,
+                        add_label_id: str | None) -> None:
+    """Issues removeLabelIds/addLabelIds for whichever of the two ids
+    is actually passed -- addLabelIds alone if remove_label_id is None
+    (a node with no source label, just an add-only "processed" marker,
+    e.g. Bill's own billinbox/done), both together for a real move
+    (e.g. Ted's tedinbox -> tedinbox/done). No-ops (no API call at all)
+    if both are None."""
+    body = {}
+    if remove_label_id:
+        body["removeLabelIds"] = [remove_label_id]
+    if add_label_id:
+        body["addLabelIds"] = [add_label_id]
+    if not body:
+        return
+    service.users().messages().modify(userId="me", id=message_id, body=body).execute()
 
 
 def get_message_detail(service, message_id: str) -> dict:

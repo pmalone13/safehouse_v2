@@ -42,28 +42,49 @@ POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_PAUL_EMAIL_POLL_INTERVAL
 MAX_SEEN_IDS = 2000
 CHANNEL = "paul_email"
 
-# GMAIL LABEL HANDOFF (added 2026-12-13, per Paul's direct instruction)
-# -- replaces the plus-tag/stub_handoff.py scheme for routing mail to
-# this node on a SHARED account. Paul applies the "billinbox" label
-# himself via a Gmail filter (and skips the inbox on it, so bayhouse's
-# own in:inbox-scoped pollers never see it either) -- this code's only
-# job is the consuming half: `node_config.json`'s `paul_email_ingest_query`
-# should be `"label:billinbox -label:billinbox/done"` on any node sharing
-# an account this way, and every message this function takes a final
-# disposition on (enqueued, skipped as self-sent, skipped as
-# unauthorized, or relayed to legacy) gets this DONE_LABEL applied right
-# alongside the existing in-memory `_seen_ids.add(message_id)` -- the
-# label is what makes that bookkeeping durable across a restart, since
-# _seen_ids itself is memory-only. A dedicated account with no sharing
-# (e.g. legacy Ted's own tedassistent@gmail.com) has no reason to use
-# this at all -- plain `"in:inbox"` is correct there, same as always.
-DONE_LABEL = "billinbox/done"
+# GMAIL LABEL HANDOFF -- added 2026-12-13 (billinbox-specific, commit
+# b932f3c), GENERALIZED the same day (per Ted's change request, relayed
+# by Paul -- Ted independently built a near-identical mechanism for his
+# own "tedinbox" while merging the same three commits onto ted-v2, and
+# asked that this node's hardcoded billinbox/DONE_LABEL version be
+# replaced with his config-driven pair so both nodes share one
+# mechanism instead of two drifting copies). Paul applies the SOURCE
+# label himself via a Gmail filter (and skips the inbox on it, so
+# bayhouse's own in:inbox-scoped pollers never see it either) --
+# this code's job is the consuming half: `node_config.json`'s
+# `paul_email_source_label`/`paul_email_processed_label` name the two
+# labels (e.g. "billinbox"/"billinbox/done" for this node, "tedinbox"/
+# "tedinbox/done" for Ted's), resolved ONCE at startup in `main()` via
+# `google_client.get_label_id()` and threaded through as plain
+# parameters -- never re-looked-up per message. `_move_to_processed()`
+# below is a no-op if both ids are None, so a node not sharing its
+# account (legacy Ted's own tedassistent@gmail.com, a dedicated
+# account) just leaves both config fields unset and this whole
+# mechanism disappears for it. Bill's own config sets ONLY
+# `paul_email_processed_label="billinbox/done"` (no source label) --
+# the add-only semantics this started with; Ted's own config sets BOTH
+# (a real move, tedinbox -> tedinbox/done).
+#
+# Applied at every point this function takes a FINAL disposition on a
+# message within ingest() (self-sent skip, unauthorized-voice skip,
+# legacy relay) -- but deliberately NOT at the main enqueue path
+# anymore. "Processed" means answered, not just ingested: the real
+# reply for an enqueued message is sent later, by
+# deliver_pending_replies(), which is the one that now applies the
+# label once send_reply() actually succeeds.
+def _move_to_processed(service, message_id: str | None,
+                        source_label_id: str | None, processed_label_id: str | None) -> None:
+    if not message_id or (source_label_id is None and processed_label_id is None):
+        return
+    google_client.move_message_label(service, message_id, source_label_id, processed_label_id)
+
 
 _seen_ids: set[str] = set()
 _seeded = False
 
 
-def ingest(service, config, query: str = "in:inbox") -> int:
+def ingest(service, config, query: str = "in:inbox",
+           source_label_id: str | None = None, processed_label_id: str | None = None) -> int:
     """Returns the number of messages enqueued. First call seeds the
     baseline only (same convention as every other detector in this
     lineage) -- nothing already sitting in the inbox when this process
@@ -78,8 +99,9 @@ def ingest(service, config, query: str = "in:inbox") -> int:
     work), this MUST be scoped so this node and bayhouse never see the
     same message -- the current convention (2026-12-13) is a Gmail
     label Paul applies himself via a filter, e.g.
-    `"label:billinbox -label:billinbox/done"` (see DONE_LABEL above),
-    NOT the narrower plus-tag address scoping this docstring used to
+    `"label:billinbox -label:billinbox/done"` (see the GMAIL LABEL
+    HANDOFF comment above `_move_to_processed()`), NOT the narrower
+    plus-tag address scoping this docstring used to
     recommend (that only reduced collision odds for a disposable test
     stub; it never eliminated the root cause of two real production
     pollers sharing one account). `node_config.json`'s
@@ -114,7 +136,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
         # self-send can never loop through legacy's queue either.
         if config.gmail_account and config.gmail_account in detail["sender"]:
             _seen_ids.add(message_id)
-            google_client.add_label(service, message_id, DONE_LABEL)
+            _move_to_processed(service, message_id, source_label_id, processed_label_id)
             log.info("skipped self-sent email from=%r subject=%r message_id=%s "
                       "-- this node's own outbound reply, not new inbound traffic",
                       detail["sender"], detail["subject"], message_id)
@@ -138,7 +160,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
             sender_phone = voice_notification.extract_sender_phone(detail["subject"])
             if not voice_notification.is_authorized(sender_phone):
                 _seen_ids.add(message_id)
-                google_client.add_label(service, message_id, DONE_LABEL)
+                _move_to_processed(service, message_id, source_label_id, processed_label_id)
                 log.info("skipped text from unauthorized/unknown phone=%r subject=%r message_id=%s",
                           sender_phone, detail["subject"], message_id)
                 continue
@@ -163,7 +185,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
                     config.legacy_queue_db_path, detail["sender"], detail["subject"], remaining_body,
                 )
                 _seen_ids.add(message_id)
-                google_client.add_label(service, message_id, DONE_LABEL)
+                _move_to_processed(service, message_id, source_label_id, processed_label_id)
                 log.info("relayed to legacy [mode=%s legacy_tag=%s] email from=%r message_id=%s",
                           mode, is_legacy, detail["sender"], message_id)
                 enqueued += 1
@@ -233,6 +255,14 @@ def ingest(service, config, query: str = "in:inbox") -> int:
             "subject": detail["subject"],
             "thread_id": detail["thread_id"],
             "in_reply_to_header": detail["message_id_header"],
+            # Carried through to deliver_pending_replies() below -- that's
+            # the function that now applies the processed label, once a
+            # reply to THIS message actually sends, not here at enqueue
+            # time. Added 2026-12-13 alongside the move from "mark
+            # processed at ingest" to "mark processed at deliver" -- this
+            # field didn't exist before since nothing downstream needed
+            # the original Gmail message id.
+            "message_id": message_id,
         }
         # external_id=message_id -- added 2026-12-11, flagged by Rufus:
         # _seen_ids above is in-memory only, reset on every restart, so
@@ -243,7 +273,6 @@ def ingest(service, config, query: str = "in:inbox") -> int:
         # same message_id next poll will no-op instead of double-enqueueing.
         queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag, external_id=message_id)
         _seen_ids.add(message_id)
-        google_client.add_label(service, message_id, DONE_LABEL)
         if tag:
             log.info("enqueued TEST-tagged [%s] email from=%r message_id=%s", tag, detail["sender"], message_id)
         else:
@@ -257,7 +286,8 @@ def ingest(service, config, query: str = "in:inbox") -> int:
     return enqueued
 
 
-def deliver_pending_replies(service) -> int:
+def deliver_pending_replies(service, source_label_id: str | None = None,
+                             processed_label_id: str | None = None) -> int:
     delivered = 0
     for row in queue_db.get_unreplied_done(CHANNEL):
         payload = row["payload"]
@@ -272,6 +302,12 @@ def deliver_pending_replies(service) -> int:
             subject=payload.get("subject", ""), body_text=reply_text,
         )
         queue_db.mark_replied(row["id"])
+        # Moved here from ingest(), 2026-12-13, per Ted's change request:
+        # "processed" means answered, not just ingested -- applying the
+        # label only once the real reply has actually sent. payload may
+        # lack "message_id" for a row enqueued before this field existed
+        # (_move_to_processed() itself already no-ops on a missing id).
+        _move_to_processed(service, payload.get("message_id"), source_label_id, processed_label_id)
         if row["tag"]:
             log.info("delivered TEST-tagged [%s] reply for message id=%s", row["tag"], row["id"])
         else:
@@ -280,8 +316,12 @@ def deliver_pending_replies(service) -> int:
     return delivered
 
 
-def poll_once(service, config, query: str = "in:inbox") -> tuple[int, int]:
-    return ingest(service, config, query=query), deliver_pending_replies(service)
+def poll_once(service, config, query: str = "in:inbox", source_label_id: str | None = None,
+              processed_label_id: str | None = None) -> tuple[int, int]:
+    return (ingest(service, config, query=query, source_label_id=source_label_id,
+                   processed_label_id=processed_label_id),
+            deliver_pending_replies(service, source_label_id=source_label_id,
+                                     processed_label_id=processed_label_id))
 
 
 def main() -> None:
@@ -292,9 +332,20 @@ def main() -> None:
         return
     service = google_client.get_client(config.gmail_client_secret_path, config.gmail_token_path)
     ingest_disabled = config.paul_email_ingest_mode == "disabled"
-    log.info("paul_email_transport starting for node '%s' (poll=%ss, query=%r, ingest_mode=%r)",
+    # Resolved ONCE here, never per-message -- a label's id never
+    # changes for the life of the account. Either or both stay None on
+    # a node not sharing its account (nothing configured) or if a
+    # configured label name doesn't actually exist yet in Gmail
+    # (get_label_id() doesn't create one -- see transports/google_client.py).
+    source_label_id = (google_client.get_label_id(service, config.paul_email_source_label)
+                        if config.paul_email_source_label else None)
+    processed_label_id = (google_client.get_label_id(service, config.paul_email_processed_label)
+                          if config.paul_email_processed_label else None)
+    log.info("paul_email_transport starting for node '%s' (poll=%ss, query=%r, ingest_mode=%r, "
+              "source_label=%r->%r, processed_label=%r->%r)",
               config.node_name, POLL_INTERVAL_SECONDS, config.paul_email_ingest_query,
-              config.paul_email_ingest_mode)
+              config.paul_email_ingest_mode, config.paul_email_source_label, source_label_id,
+              config.paul_email_processed_label, processed_label_id)
     while True:
         try:
             if ingest_disabled:
@@ -304,9 +355,12 @@ def main() -> None:
                 # queue.db -- calling ingest() here too would poll the
                 # same inbox a second time and race against it.
                 n_in = 0
-                n_out = deliver_pending_replies(service)
+                n_out = deliver_pending_replies(service, source_label_id=source_label_id,
+                                                 processed_label_id=processed_label_id)
             else:
-                n_in, n_out = poll_once(service, config, query=config.paul_email_ingest_query)
+                n_in, n_out = poll_once(service, config, query=config.paul_email_ingest_query,
+                                         source_label_id=source_label_id,
+                                         processed_label_id=processed_label_id)
             if n_in or n_out:
                 log.info("ingested %s, delivered %s", n_in, n_out)
         except Exception as exc:

@@ -265,44 +265,92 @@ filtered OUT of the inbox is invisible to all three automatically, with
 zero bayhouse-side code change needed.
 
 This repo's side is the consuming half, in `transports/
-paul_email_transport.py` and `transports/google_client.py`:
-- `node_config.json`'s `paul_email_ingest_query` becomes
-  `"label:<node>inbox -label:<node>inbox/done"` (e.g.
-  `"label:billinbox -label:billinbox/done"`) on any node sharing an
-  account this way -- a dedicated single-purpose account (legacy Ted's
-  own `tedassistent@gmail.com`) has no reason to use this, plain
-  `"in:inbox"` stays correct there.
-- `google_client.add_label(service, message_id, label_name)` (new) --
-  looks up or creates the label (cached per process; Gmail renders a
-  `/` in a label name as nested purely for display, the API treats it
-  as an ordinary flat name, no "create the parent first" step needed)
-  and applies it via `messages.modify`.
-- `paul_email_transport.py`'s `ingest()` applies `DONE_LABEL`
-  (`"billinbox/done"`) at every point it already does
-  `_seen_ids.add(message_id)` -- enqueued, skipped as self-sent,
-  skipped as an unauthorized voice sender, or relayed to legacy -- so
-  the Gmail label becomes the durable record of "already handled,"
-  surviving a restart the way the in-memory `_seen_ids` set never
-  could on its own.
+paul_email_transport.py` and `transports/google_client.py`. **The
+billinbox-specific version below was GENERALIZED the same day** --
+Ted, merging these same commits onto `ted-v2`, independently built a
+near-identical mechanism for his own "tedinbox" and asked (relayed by
+Paul, since a per-message node turn has no write access to this repo
+to apply its own change) that Bill's hardcoded version be replaced
+with his config-driven pair, so both nodes share one mechanism rather
+than two drifting copies:
+
+- `node_config.json` gains `paul_email_source_label`/
+  `paul_email_processed_label` (both optional, default None -- a
+  dedicated single-purpose account like legacy Ted's own
+  `tedassistent@gmail.com` leaves both unset and this whole mechanism
+  disappears for it). Bill's own config sets ONLY
+  `paul_email_processed_label="billinbox/done"` (add-only, the
+  behavior this started with); Ted's sets BOTH (a real move,
+  `tedinbox -> tedinbox/done`). `paul_email_ingest_query` is unrelated
+  to these two fields and stays whatever search query matches the
+  SOURCE label, e.g. `"label:billinbox -label:billinbox/done"`.
+- `google_client.get_label_id(service, name) -> str | None` (renamed
+  from the billinbox-era `_get_or_create_label_id` -- LOOKUP ONLY now,
+  returns `None` for a name that isn't an existing label rather than
+  creating one; every label this mechanism touches is expected to
+  already exist, created by Paul ahead of time, same as the routing
+  label itself) and `google_client.move_message_label(service,
+  message_id, remove_label_id, add_label_id)` (renamed from
+  `add_label` -- issues `removeLabelIds`/`addLabelIds` for whichever of
+  the two ids is actually passed, `addLabelIds` alone if
+  `remove_label_id` is `None`, a no-op API-call-free no-op if both
+  are `None`).
+- Both label ids are resolved ONCE at startup in `main()` via
+  `get_label_id()` and threaded through as plain parameters --
+  `ingest()`/`deliver_pending_replies()`/`poll_once()` all gained
+  `source_label_id`/`processed_label_id` parameters, never re-looked-up
+  per message. `paul_email_transport.py`'s new `_move_to_processed()`
+  helper wraps `move_message_label()` with the "no-op if both ids are
+  None" guard.
+- **Real semantic fix, not just a rename**: applying the processed
+  label moved OFF the main enqueue path entirely and onto
+  `deliver_pending_replies()`, right after `send_reply()` actually
+  succeeds -- Ted's framing: "processed" means ANSWERED, not just
+  ingested. The three immediate, self-contained dispositions inside
+  `ingest()` (self-sent skip, unauthorized-voice skip, legacy relay --
+  nothing further happens in THIS transport for any of these) still
+  mark processed right there, unchanged. This needed one new payload
+  field, `message_id` (the Gmail id), carried from `ingest()` through
+  `queue_db` into `deliver_pending_replies()`, since nothing downstream
+  previously needed the original message id at all.
 
 **Scope widened, re-auth required**: `messages.modify` needs the
 `gmail.modify` scope, which neither the old `gmail.readonly` nor
 `gmail.send` covers -- `google_client.py`'s `SCOPES` now requests
 `gmail.modify` alone (a superset of both). An existing `.gmail_token.json`
 does NOT pick up a widened scope on its own; any node using
-`add_label()` needs its old token deleted and the interactive browser
-auth flow re-run once (Paul's hands, same as every other credential
-setup in this lineage) before label calls will succeed. Until that's
-done, `add_label()` fails with an insufficient-scope API error on every
-call -- caught by `main()`'s own top-level `try/except`, so it doesn't
-crash the poll loop, but the message DOES get correctly enqueued
-regardless (the label failure happens after `queue_db.enqueue()`
-already succeeded) and, since the done label never actually lands,
-keeps matching the same search query and gets harmlessly re-enqueued
-each poll -- `queue_db.enqueue()`'s own `external_id` dedup (see LOCAL
-HANDOFF above) absorbs the repeats without creating duplicate rows.
-Self-healing once re-authorized, but still worth doing promptly rather
-than relying on that fallback.
+`move_message_label()` needs its old token deleted and the interactive
+browser auth flow re-run once via `scripts/authorize_once.py` (Paul's
+hands, same as every other credential setup in this lineage) before
+label calls will succeed. Until that's done, the call fails with an
+insufficient-scope API error on every attempt -- caught by `main()`'s
+own top-level `try/except`, so it doesn't crash the poll loop, but the
+message DOES get correctly enqueued regardless and, since the
+processed label never actually lands, keeps matching the same search
+query and gets harmlessly re-enqueued each poll -- `queue_db.enqueue()`'s
+own `external_id` dedup (see LOCAL HANDOFF above) absorbs the repeats
+without creating duplicate rows. Self-healing once re-authorized, but
+still worth doing promptly rather than relying on that fallback.
+
+**Second real bug, found by Ted redeploying this exact widening onto
+`ted-v2`**: `google_client.get_client()` was passing the module's
+CURRENT `SCOPES` into `Credentials.from_authorized_user_file()` even
+when loading an EXISTING token from disk. That argument is a HARD
+OVERRIDE of what the loaded credentials ask Google for on their NEXT
+refresh, not a hint -- so the moment `SCOPES` widened to `gmail.modify`,
+the very next token refresh asked Google for a scope the existing
+`refresh_token` was never actually granted, and crashed outright with
+a hard `invalid_scope` `RefreshError` -- NOT the soft per-call 403 this
+whole re-auth story above was designed around. Took down
+`email_poll_loop` and `paul_email_transport` on Ted's first redeploy
+after the widening landed; would have hit every other node the same
+way the moment its own token's access_token next expired and needed a
+refresh. Fixed by dropping the `SCOPES` argument when loading an
+EXISTING token (`Credentials.from_authorized_user_file(str(token_path))`
+with no second argument) -- it then falls back to whatever scope is
+actually embedded in the token file itself, so a `SCOPES` widening only
+ever takes effect through a genuine new consent flow
+(`authorize_once.py`), never silently via a refresh.
 
 ## AAG (AI AIR GAP) -- CERTIFIED EXECUTION, AUTHORED/APPROVED VIA TEXT (added 2026-12-06)
 

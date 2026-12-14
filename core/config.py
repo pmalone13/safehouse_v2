@@ -34,6 +34,8 @@ class NodeConfig:
     gmail_token_path: Path | None
     paul_email_ingest_query: str
     paul_email_ingest_mode: str
+    paul_email_source_label: str | None
+    paul_email_processed_label: str | None
     aag_authorized_approvers: set
     aag_notify_address: str | None
     aag_scheduler_poll_seconds: int
@@ -88,6 +90,17 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         # is unaffected either way -- it never polls, just sends, so
         # there's nothing to race.
         paul_email_ingest_mode=raw.get("paul_email_ingest_mode", "poll"),
+        # Gmail LABEL HANDOFF, added 2026-12-13 -- see
+        # transports/paul_email_transport.py's own comment above
+        # _move_to_processed() for the full design. Both None/absent
+        # (default) = this node doesn't use label-based routing/marking
+        # at all, same as a dedicated single-purpose account. Set only
+        # paul_email_processed_label for an add-only "mark processed"
+        # node (e.g. Bill's "billinbox/done"); set BOTH for a real
+        # move-on-processed node (e.g. Ted's "tedinbox" ->
+        # "tedinbox/done").
+        paul_email_source_label=raw.get("paul_email_source_label"),
+        paul_email_processed_label=raw.get("paul_email_processed_label"),
         # The hard, code-level enforcement point for "who is allowed to
         # certify/publish an AAG entry" -- deliberately a plain config
         # list checked inside scripts/aag_cli.py's publish command
