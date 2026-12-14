@@ -42,6 +42,23 @@ POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_PAUL_EMAIL_POLL_INTERVAL
 MAX_SEEN_IDS = 2000
 CHANNEL = "paul_email"
 
+# GMAIL LABEL HANDOFF (added 2026-12-13, per Paul's direct instruction)
+# -- replaces the plus-tag/stub_handoff.py scheme for routing mail to
+# this node on a SHARED account. Paul applies the "billinbox" label
+# himself via a Gmail filter (and skips the inbox on it, so bayhouse's
+# own in:inbox-scoped pollers never see it either) -- this code's only
+# job is the consuming half: `node_config.json`'s `paul_email_ingest_query`
+# should be `"label:billinbox -label:billinbox/done"` on any node sharing
+# an account this way, and every message this function takes a final
+# disposition on (enqueued, skipped as self-sent, skipped as
+# unauthorized, or relayed to legacy) gets this DONE_LABEL applied right
+# alongside the existing in-memory `_seen_ids.add(message_id)` -- the
+# label is what makes that bookkeeping durable across a restart, since
+# _seen_ids itself is memory-only. A dedicated account with no sharing
+# (e.g. legacy Ted's own tedassistent@gmail.com) has no reason to use
+# this at all -- plain `"in:inbox"` is correct there, same as always.
+DONE_LABEL = "billinbox/done"
+
 _seen_ids: set[str] = set()
 _seeded = False
 
@@ -55,15 +72,19 @@ def ingest(service, config, query: str = "in:inbox") -> int:
     `query` defaults to the whole inbox, correct for a genuinely
     dedicated single-purpose account (legacy Ted's own
     tedassistent@gmail.com). On a SHARED account already in active use
-    by something else (e.g. running a test node against bayhouse's own
-    psmalone13@gmail.com, which email_topic_monitor.py/
-    ted_protocol_monitor.py/conversation_coordinator.py already poll
-    for real production work), this MUST be narrowed -- e.g.
-    `"in:inbox to:psmalone13+billv2test@gmail.com"` -- or this node
-    will race with whatever else is already reading that inbox.
-    `node_config.json`'s `paul_email_ingest_query` is read by `main()`
-    below precisely so this is a config decision, not a code change,
-    per node."""
+    by something else (e.g. this node's own psmalone13@gmail.com,
+    which email_topic_monitor.py/ted_protocol_monitor.py/
+    conversation_coordinator.py already poll for real production
+    work), this MUST be scoped so this node and bayhouse never see the
+    same message -- the current convention (2026-12-13) is a Gmail
+    label Paul applies himself via a filter, e.g.
+    `"label:billinbox -label:billinbox/done"` (see DONE_LABEL above),
+    NOT the narrower plus-tag address scoping this docstring used to
+    recommend (that only reduced collision odds for a disposable test
+    stub; it never eliminated the root cause of two real production
+    pollers sharing one account). `node_config.json`'s
+    `paul_email_ingest_query` is read by `main()` below precisely so
+    this is a config decision, not a code change, per node."""
     global _seeded
     messages = google_client.list_new_messages(service, query=query, max_results=25)
     new_ids = [m["id"] for m in messages if m["id"] not in _seen_ids]
@@ -93,6 +114,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
         # self-send can never loop through legacy's queue either.
         if config.gmail_account and config.gmail_account in detail["sender"]:
             _seen_ids.add(message_id)
+            google_client.add_label(service, message_id, DONE_LABEL)
             log.info("skipped self-sent email from=%r subject=%r message_id=%s "
                       "-- this node's own outbound reply, not new inbound traffic",
                       detail["sender"], detail["subject"], message_id)
@@ -116,6 +138,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
             sender_phone = voice_notification.extract_sender_phone(detail["subject"])
             if not voice_notification.is_authorized(sender_phone):
                 _seen_ids.add(message_id)
+                google_client.add_label(service, message_id, DONE_LABEL)
                 log.info("skipped text from unauthorized/unknown phone=%r subject=%r message_id=%s",
                           sender_phone, detail["subject"], message_id)
                 continue
@@ -140,6 +163,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
                     config.legacy_queue_db_path, detail["sender"], detail["subject"], remaining_body,
                 )
                 _seen_ids.add(message_id)
+                google_client.add_label(service, message_id, DONE_LABEL)
                 log.info("relayed to legacy [mode=%s legacy_tag=%s] email from=%r message_id=%s",
                           mode, is_legacy, detail["sender"], message_id)
                 enqueued += 1
@@ -219,6 +243,7 @@ def ingest(service, config, query: str = "in:inbox") -> int:
         # same message_id next poll will no-op instead of double-enqueueing.
         queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag, external_id=message_id)
         _seen_ids.add(message_id)
+        google_client.add_label(service, message_id, DONE_LABEL)
         if tag:
             log.info("enqueued TEST-tagged [%s] email from=%r message_id=%s", tag, detail["sender"], message_id)
         else:

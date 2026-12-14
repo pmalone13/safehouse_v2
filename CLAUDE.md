@@ -217,6 +217,93 @@ non-matching message correctly fell through untouched, and the live
 redeployed stub logged `ingest_mode='disabled'` / `ingested 0` while
 still successfully delivering a pending reply.
 
+**SUPERSEDED for real production sharing, 2026-12-13 -- see GMAIL
+LABEL HANDOFF below.** The above was built for a genuinely disposable
+TEST stub ("bill-v2-test") and is still the right mechanism for that
+exact case (a throwaway generation that may not even outlive the
+session). It stopped being the right mechanism the moment "bill"
+graduated to real production (2026-12-12, see this node's own
+`projects/CLAUDE.md` project history) -- at that point `bayhouse`
+and `bill` were two permanent, independently-evolving production
+systems both wanting the SAME shared account, and a plus-tag address
++ a direct cross-repo sqlite INSERT is a worse fit for that than for
+a stub: it requires bayhouse's own poller to know about every other
+production node sharing its account by name, forever, and gives the
+receiving node no independent way to poll/verify/retry on its own.
+
+## GMAIL LABEL HANDOFF FOR REAL PRODUCTION SHARING (added 2026-12-13)
+
+Paul's own direction, after confirming a real instance of the exact
+bug LOCAL HANDOFF above was originally built to prevent: once `bill`
+became production, its own `paul_email_ingest_mode` got left at
+`"poll"` with a query narrowed only to `from:txt.voice.google.com` --
+not disabled, not handed off -- so it was independently polling the
+SAME shared `psmalone13@gmail.com` account `bayhouse`'s own
+`text_monitor.py` already polls with the IDENTICAL query, a real
+duplicate-processing risk for every incoming text. Separately
+confirmed the same failure SHAPE exists for the Ted peer channel too:
+`bayhouse`'s legacy `ted_protocol_monitor.py` and this repo's own
+`transports/email_transport.py` both scan the inbox broadly for mail
+from `tedassistent@gmail.com` with attachments, and (checked directly)
+both hold the IDENTICAL Fernet key for that sender -- so a single
+message from Ted can decrypt and get acted on by both sides
+independently. The label mechanism below fixes the Paul-facing half;
+the Ted-peer-channel half is a known, confirmed-real, NOT YET FIXED
+finding -- flagged to Paul, not silently resolved, since deciding
+which of the two Ted channels should be authoritative going forward is
+his call, not a mechanical fix.
+
+**The mechanism**: Paul manages a Gmail FILTER on `psmalone13@gmail.com`
+himself (no code involved in this half) that applies a label -- by
+convention `<node>inbox`, e.g. `billinbox` for this node -- to mail
+meant for this node, and sets that filter to ALSO skip the inbox. That
+second part is what actually closes the race: every one of bayhouse's
+own pollers (`text_monitor.py`, `email_topic_monitor.py`,
+`ted_protocol_monitor.py`) scopes its own query to `in:inbox` (directly
+or as `list_new_messages()`'s own default) -- mail that's been
+filtered OUT of the inbox is invisible to all three automatically, with
+zero bayhouse-side code change needed.
+
+This repo's side is the consuming half, in `transports/
+paul_email_transport.py` and `transports/google_client.py`:
+- `node_config.json`'s `paul_email_ingest_query` becomes
+  `"label:<node>inbox -label:<node>inbox/done"` (e.g.
+  `"label:billinbox -label:billinbox/done"`) on any node sharing an
+  account this way -- a dedicated single-purpose account (legacy Ted's
+  own `tedassistent@gmail.com`) has no reason to use this, plain
+  `"in:inbox"` stays correct there.
+- `google_client.add_label(service, message_id, label_name)` (new) --
+  looks up or creates the label (cached per process; Gmail renders a
+  `/` in a label name as nested purely for display, the API treats it
+  as an ordinary flat name, no "create the parent first" step needed)
+  and applies it via `messages.modify`.
+- `paul_email_transport.py`'s `ingest()` applies `DONE_LABEL`
+  (`"billinbox/done"`) at every point it already does
+  `_seen_ids.add(message_id)` -- enqueued, skipped as self-sent,
+  skipped as an unauthorized voice sender, or relayed to legacy -- so
+  the Gmail label becomes the durable record of "already handled,"
+  surviving a restart the way the in-memory `_seen_ids` set never
+  could on its own.
+
+**Scope widened, re-auth required**: `messages.modify` needs the
+`gmail.modify` scope, which neither the old `gmail.readonly` nor
+`gmail.send` covers -- `google_client.py`'s `SCOPES` now requests
+`gmail.modify` alone (a superset of both). An existing `.gmail_token.json`
+does NOT pick up a widened scope on its own; any node using
+`add_label()` needs its old token deleted and the interactive browser
+auth flow re-run once (Paul's hands, same as every other credential
+setup in this lineage) before label calls will succeed. Until that's
+done, `add_label()` fails with an insufficient-scope API error on every
+call -- caught by `main()`'s own top-level `try/except`, so it doesn't
+crash the poll loop, but the message DOES get correctly enqueued
+regardless (the label failure happens after `queue_db.enqueue()`
+already succeeded) and, since the done label never actually lands,
+keeps matching the same search query and gets harmlessly re-enqueued
+each poll -- `queue_db.enqueue()`'s own `external_id` dedup (see LOCAL
+HANDOFF above) absorbs the repeats without creating duplicate rows.
+Self-healing once re-authorized, but still worth doing promptly rather
+than relying on that fallback.
+
 ## AAG (AI AIR GAP) -- CERTIFIED EXECUTION, AUTHORED/APPROVED VIA TEXT (added 2026-12-06)
 
 A direct consequence of confirming `core/coordinator.py` runs every

@@ -15,8 +15,17 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
 SCOPES = [
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.send",
+    # Widened from gmail.readonly + gmail.send to the single gmail.modify
+    # scope, 2026-12-13 -- add_label()'s messages.modify call (the new
+    # billinbox/done marking) needs write access to a message's labels,
+    # which neither readonly nor send covers. gmail.modify is a superset
+    # of both (all read/write except permanent delete bypassing Trash),
+    # so this is a widening, not an addition alongside the old two.
+    # An existing token.json does NOT pick up a widened scope on its own
+    # -- delete it and re-run the interactive authorize flow (a real
+    # browser login, can't be scripted) for any node whose token predates
+    # this change.
+    "https://www.googleapis.com/auth/gmail.modify",
 ]
 
 
@@ -37,6 +46,44 @@ def get_client(client_secret_path: Path, token_path: Path):
 def list_new_messages(service, query: str, max_results: int = 25) -> list:
     resp = service.users().messages().list(userId="me", q=query, maxResults=max_results).execute()
     return resp.get("messages", [])
+
+
+# Per-process cache: label NAME -> Gmail's own label ID. A label's id
+# never changes for the life of the account, so one lookup/create per
+# name per process is enough -- never re-fetched on every single
+# add_label() call, which would otherwise mean one extra API round
+# trip per message handled.
+_label_id_cache: dict[str, str] = {}
+
+
+def _get_or_create_label_id(service, name: str) -> str:
+    if name in _label_id_cache:
+        return _label_id_cache[name]
+    resp = service.users().labels().list(userId="me").execute()
+    for label in resp.get("labels", []):
+        if label["name"] == name:
+            _label_id_cache[name] = label["id"]
+            return label["id"]
+    # Not found -- create it. Gmail's own UI renders a "/" in a label
+    # name as nested (e.g. "billinbox/done" shows nested under
+    # "billinbox"), but the API treats it as a perfectly ordinary flat
+    # label name underneath -- no separate "create the parent first"
+    # step needed, and this never tries to create "billinbox" itself
+    # (that one's expected to already exist, applied by a Gmail filter
+    # Paul manages himself, never by this code).
+    created = service.users().labels().create(
+        userId="me",
+        body={"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
+    ).execute()
+    _label_id_cache[name] = created["id"]
+    return created["id"]
+
+
+def add_label(service, message_id: str, label_name: str) -> None:
+    label_id = _get_or_create_label_id(service, label_name)
+    service.users().messages().modify(
+        userId="me", id=message_id, body={"addLabelIds": [label_id]}
+    ).execute()
 
 
 def get_message_detail(service, message_id: str) -> dict:
