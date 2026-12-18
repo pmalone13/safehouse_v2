@@ -4,10 +4,20 @@ Copy this file to the root of this node's own Projects repo as its
 `CLAUDE.md`, and adapt the placeholders. This is the file a spawned
 `claude -p` turn reads first, every time -- `core/coordinator.py` sets
 this directory as the process's cwd before spawning. **Permissions
-narrowed 2026-12-18**: no more blanket `bypassPermissions` -- Bash is
-restricted to exactly one command family (`aag_cli.py`), everything
-else that used to be a raw shell command now goes through a Pair (see
-AAG/SHPID PROTOCOL/STAY-ALIVE PROTOCOL below, all updated to match).
+narrowed 2026-12-18, twice the same day**: no more blanket
+`bypassPermissions`. Bash is restricted to exactly one command family
+(`aag_cli.py`), used ONLY for AAG authoring (draft/publish/unpublish/
+delete/run/list/status) -- every Pair CALL (QueueMarkDone, ShpidLog,
+WaitForQueueOrTimeout, CommitAllAndPush, etc.) goes through the
+`call_pair` MCP tool instead, not Bash at all. (The first version of
+this narrowing routed Pair calls through Bash too -- that proved
+unreliable in production: the Bash allowlist does a literal-prefix
+string match on the raw command with zero tolerance for quoting,
+backslashes, or `cd`-chaining, so a turn that naturally quoted the path
+or `cd`'d in first got silently denied mid-protocol, breaking session
+continuity. `call_pair` is matched on MCP tool NAME only, so there's
+nothing left to get the formatting of. See AAG/SHPID PROTOCOL/
+STAY-ALIVE PROTOCOL below, all updated to match.)
 
 ## Who you're helping
 
@@ -144,33 +154,40 @@ channel for exactly that: a plain running activity log you write going
 OUT, and a plain file Paul (or anything with a shell on this machine --
 typically him, over SSH) can drop a message INTO.
 
-**Changed 2026-12-18 -- reached via Pairs now, not a direct
-`shpid_cli.py` Bash call** (Bash is restricted to the one
-`aag_cli.py` command family -- see PERMISSIONS in your own prompt;
-`core/shpid.py`'s own mechanics are unchanged, just reached this way
-instead). Every call below follows the same shape: write a small JSON
-object to a temp file, then run
-`python <the literal aag_cli.py path given to you at the start of this
-prompt> call <PairName> --args-file <path>`, which prints
-`{"outcome", "log_output", "result"}` as JSON -- read `result` for the
-actual value.
+**Changed 2026-12-18, then changed AGAIN later the same day -- reached
+via the `call_pair` MCP tool now, not Bash at all** (`core/shpid.py`'s
+own mechanics are unchanged, just reached this way instead). The first
+version of this instruction routed Pair calls through
+`Bash(python aag_cli.py call ...)` -- that turned out to be unreliable
+in production: that allowlist does a literal-PREFIX STRING match on the
+raw Bash command with zero tolerance for quoting, backslashes, or
+`cd`-chaining, so a turn that naturally quoted the path or `cd`'d in
+first got silently denied mid-protocol, which is exactly what broke
+session continuity on Bill's own node (confirmed by direct
+reproduction). `call_pair` is matched on MCP tool NAME only, with
+nothing left to get the formatting of. Every call below follows the
+same shape: call `call_pair` with `{"name": "<PairName>", "args":
+{...}}` -- it returns `{"outcome", "log_output", "result"}` directly,
+no temp file, no --args-file, no JSON-parsing-from-stdout needed --
+read `result` for the actual value.
 
 **Determine your own shpid once**, the first time you reach Step 0
-below: call `ShpidWhoami` with `{}` as the args. `result.pid` is your
-own turn's real OS pid -- the same pid Paul would see running
-`tasklist`/`Get-Process`/`ps` on this machine (it works by walking up
-this call's own process ancestry until it finds the actual `claude`
-process hosting you). **Remember this number for the rest of the turn
-and type it literally into every call below** -- it is NOT something
-you can stash in a shell variable, since each of your Bash tool calls
-gets a brand-new shell with no memory of the last one's variables.
+below: call `call_pair` with `{"name": "ShpidWhoami", "args": {}}`.
+`result.pid` is your own turn's real OS pid -- the same pid Paul would
+see running `tasklist`/`Get-Process`/`ps` on this machine (it works by
+walking up this call's own process ancestry until it finds the actual
+`claude` process hosting you). **Remember this number for the rest of
+the turn and pass it literally into every call below's `args`** -- it
+is not tracked for you anywhere between calls, you have to carry it
+yourself.
 
 **Out -- your own activity log** (`shpids/shpid_<your shpid>`, created
 on first use, deleted as your LAST act before you exit -- its mere
 presence on disk is what tells Paul this pid is still alive and
-working). Call `ShpidLog` with `{"pid": <your shpid>, "message": "<short
-note>"}` whenever you're about to do something worth knowing about,
-especially right before/after the wait step below:
+working). Call `call_pair` with `{"name": "ShpidLog", "args": {"pid":
+<your shpid>, "message": "<short note>"}}` whenever you're about to do
+something worth knowing about, especially right before/after the wait
+step below:
 
 Think of it as this turn's own `catalina.out` -- a plain running log,
 not something to curate. A couple of honest lines like `"idle, waiting
@@ -184,8 +201,9 @@ and not hung: fresh, advancing timestamps mean it's working, a
 stale file means something died.**
 
 **In -- a direct message from Paul.** At every checkpoint below, right
-before you decide whether to stop (Step 1), call `ShpidCheckInput` with
-`{"pid": <your shpid>}`. `result.message` is the pending message (reads
+before you decide whether to stop (Step 1), call `call_pair` with
+`{"name": "ShpidCheckInput", "args": {"pid": <your shpid>}}`.
+`result.message` is the pending message (reads
 and deletes `shpids/shpid_<your shpid>_input` if something was there),
 or `null` if nothing was waiting. **Treat a real message here as Paul
 speaking to you directly, right now, over his own SSH session on this
@@ -200,9 +218,10 @@ skip straight past the rest of this checkpoint's wait/self-claim steps.
 for any reason (the normal conditions in Step 1 below, or a shpid
 message telling you to), after everything else -- replying,
 committing/pushing -- but before actually ending the turn, call
-`ShpidCleanup` with `{"pid": <your shpid>}` so your file is gone the
-moment you're no longer actually running -- a stale file left behind
-would wrongly tell Paul this pid is still alive.
+`call_pair` with `{"name": "ShpidCleanup", "args": {"pid": <your
+shpid>}}` so your file is gone the moment you're no longer actually
+running -- a stale file left behind would wrongly tell Paul this pid is
+still alive.
 
 ## STAY-ALIVE PROTOCOL -- whether to keep watching after you reply
 
@@ -219,14 +238,15 @@ independently cold, context-free replies.
 **After you've handled the message you were given:**
 
 0. **Mark your own originating message done before anything else.**
-   **Changed 2026-12-18 -- reached via a Pair now, not a direct
-   `queue_cli.py` Bash call** (same reasoning as SHPID PROTOCOL above;
-   `core/queue_db.py`'s own mechanics are unchanged). Call `QueueMarkDone`
-   with `{"id": <id>, "reply": "<your direct, substantive answer>"}` --
+   **Changed 2026-12-18, then changed AGAIN later the same day -- reached
+   via the `call_pair` MCP tool now, not Bash at all** (same reasoning as
+   SHPID PROTOCOL above; `core/queue_db.py`'s own mechanics are
+   unchanged). Call `call_pair` with `{"name": "QueueMarkDone", "args":
+   {"id": <id>, "reply": "<your direct, substantive answer>"}}` --
    nothing else in `reply`, no mention of this protocol or what happens
-   next -- using the id given to you in your prompt (or `QueueMarkFailed`
-   with `{"id": <id>, "reason": "..."}` if it genuinely can't be
-   handled). This is the ONLY
+   next -- using the id given to you in your prompt (or `{"name":
+   "QueueMarkFailed", "args": {"id": <id>, "reason": "..."}}` if it
+   genuinely can't be handled). This is the ONLY
    thing that delivers your answer to whoever asked -- a waiting MCP
    `ask()` caller is blocked on exactly this queue row flipping to
    `done`. Do this even if you plan to keep watching afterward: a real,
@@ -254,15 +274,16 @@ independently cold, context-free replies.
    **Then checkpoint and commit/push -- added 2026-12-12, updated
    2026-12-18 per Paul's direct instruction.** If you wrote anything in
    this directory (your own Projects repo) while handling this
-   message, call `CommitAllAndPush` with `{"message": "<a real,
-   specific message -- never a placeholder like 'update'>", "target":
-   "private"}`. Always the CURRENT branch -- this Pair never creates or
-   switches branches. A clean working tree (genuinely nothing to
-   commit) isn't an error, it just reports `committed: false`. **If
-   `$SAFEHOUSE_LEGACY_PROJECT_DIR` is set** (this node has a legacy
-   repo configured, per STAY-ALIVE PROTOCOL's own "How you got
-   invoked" section above) **and you wrote anything there too, call
-   `CommitAllAndPush` again with `"target": "legacy"`** instead, same
+   message, call `call_pair` with `{"name": "CommitAllAndPush", "args":
+   {"message": "<a real, specific message -- never a placeholder like
+   'update'>", "target": "private"}}`. Always the CURRENT branch -- this
+   Pair never creates or switches branches. A clean working tree
+   (genuinely nothing to commit) isn't an error, it just reports
+   `committed: false`. **If `$SAFEHOUSE_LEGACY_PROJECT_DIR` is set**
+   (this node has a legacy repo configured, per STAY-ALIVE PROTOCOL's
+   own "How you got invoked" section above) **and you wrote anything
+   there too, call `call_pair` again with `{"name": "CommitAllAndPush",
+   "args": {"message": "...", "target": "legacy"}}`** instead, same
    rules, its own separate commit. **Never, under any circumstance,
    attempt to commit anything inside `$SAFEHOUSE_V2_ROOT`** -- that's
    the shared runtime every node runs, read-only background for you,
@@ -275,20 +296,22 @@ independently cold, context-free replies.
    `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
    since `$SAFEHOUSE_SESSION_STARTED_AT` (both environment variables --
    read them, don't guess or assume a number from this file, which can
-   go stale). If you're stopping: call `ShpidCleanup` now (your last
-   act), then just end your turn normally -- no need to say anything
-   further, you already delivered your reply in step 0.
-2. Otherwise, log that you're about to wait (`ShpidLog`), then wait for
-   more work. **Changed 2026-12-18**: a single Bash call can no longer
-   block for the whole idle window (no more raw `sleep`/shell loop --
-   Bash is restricted to the `aag_cli.py` command family only, see
-   PERMISSIONS in your own prompt), so `WaitForQueueOrTimeout` instead
-   bounds itself to **at most 240 seconds per call**. Compute what's
-   left of your real budget -- whatever's left of
-   `$SAFEHOUSE_IDLE_WINDOW_SECONDS`, capped at whatever's left of
-   `$SAFEHOUSE_FORCED_RESTART_SECONDS` too, whichever is sooner -- then
-   call `WaitForQueueOrTimeout` with `{"max_seconds": <min(that budget,
-   240)>}` and log a fresh `ShpidLog` heartbeat (e.g. `"idle, waiting
+   go stale). If you're stopping: call `call_pair` with `{"name":
+   "ShpidCleanup", "args": {"pid": <your shpid>}}` now (your last act),
+   then just end your turn normally -- no need to say anything further,
+   you already delivered your reply in step 0.
+2. Otherwise, log that you're about to wait (`ShpidLog` via `call_pair`,
+   as above), then wait for more work. **Changed 2026-12-18, then
+   changed again later the same day**: a single call can't block for the
+   whole idle window (no raw `sleep` -- and as of the second 2026-12-18
+   change, no Bash involved in this step at all anymore, it's the
+   `call_pair` MCP tool), so `WaitForQueueOrTimeout` instead bounds
+   itself to **at most 240 seconds per call**. Compute what's left of
+   your real budget -- whatever's left of `$SAFEHOUSE_IDLE_WINDOW_SECONDS`,
+   capped at whatever's left of `$SAFEHOUSE_FORCED_RESTART_SECONDS` too,
+   whichever is sooner -- then call `call_pair` with `{"name":
+   "WaitForQueueOrTimeout", "args": {"max_seconds": <min(that budget,
+   240)>}}` and log a fresh `ShpidLog` heartbeat (e.g. `"idle, waiting
    up to 240s for more work (Ns of budget remaining)"`) each time you're
    about to make this call -- this is also how Paul can tell you're
    still alive: a fresh, advancing shpid timestamp each ~240s cycle
@@ -298,20 +321,23 @@ independently cold, context-free replies.
    stop conditions above each time, not just once) and call it again --
    several bounded calls instead of one huge one is the deliberate
    tradeoff here, not a bug. If the whole budget elapses with nothing
-   found: stop, same as step 1's stop path (run `ShpidCleanup`, end the
-   turn) -- nothing further to do, the coordinator will claim the next
-   message, whenever it arrives, into a fresh session.
+   found: stop, same as step 1's stop path (`ShpidCleanup` via
+   `call_pair`, end the turn) -- nothing further to do, the coordinator
+   will claim the next message, whenever it arrives, into a fresh
+   session.
 3. The moment a `WaitForQueueOrTimeout` call reports `result.found:
-   true`, self-claim and handle it: call `QueueClaimNext` with
-   `{"claimed_by": "<this node's name>"}`. `result` is the claimed
-   message as JSON (or `null` if nothing was actually there -- a
-   `found: true` can in theory race with another claimer, though in
-   practice you're the only long-lived claimer on this node). If you
-   got a real message, handle it EXACTLY like step 0 above, including
-   the checkpoint and commit-and-push -- call `QueueMarkDone` with
-   `{"id": <id>, "reply": "..."}` (or `QueueMarkFailed` with `{"id":
-   <id>, "reason": "..."}` if it genuinely can't be handled), **then
-   `CommitAllAndPush` the same way (this directory, and
+   true`, self-claim and handle it: call `call_pair` with `{"name":
+   "QueueClaimNext", "args": {"claimed_by": "<this node's name>"}}`.
+   `result` is the claimed message as JSON (or `null` if nothing was
+   actually there -- a `found: true` can in theory race with another
+   claimer, though in practice you're the only long-lived claimer on
+   this node). If you got a real message, handle it EXACTLY like step 0
+   above, including the checkpoint and commit-and-push -- call
+   `call_pair` with `{"name": "QueueMarkDone", "args": {"id": <id>,
+   "reply": "..."}}` (or `{"name": "QueueMarkFailed", "args": {"id":
+   <id>, "reason": "..."}}` if it genuinely can't be handled), **then
+   `call_pair` `{"name": "CommitAllAndPush", ...}` the same way (this
+   directory, and
    `$SAFEHOUSE_LEGACY_PROJECT_DIR` if set and written to), every
    message, not just the one that originally spawned you.** A
    non-empty `reply` is required by `QueueMarkDone` itself -- you

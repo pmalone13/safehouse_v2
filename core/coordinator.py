@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -195,9 +196,49 @@ PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "dontAsk")
 # tell the spawn to type that exact same resolved path rather than
 # `$SAFEHOUSE_V2_ROOT` for this one specific purpose.
 AAG_CLI_PATH = (Path(__file__).resolve().parent.parent / "scripts" / "aag_cli.py").as_posix()
+
+# LOCAL PAIR MCP TOOL, added 2026-12-18 (later the same day as the Bash
+# narrowing above) -- replaces the Bash(python aag_cli.py call ...) path
+# for System/Local Pair CALLS specifically (QueueMarkDone, ShpidLog,
+# WaitForQueueOrTimeout, CommitAllAndPush, etc. -- the high-frequency
+# mechanics STAY-ALIVE/SHPID PROTOCOL hammer every message and every
+# ~240s idle cycle). Root cause, confirmed by direct reproduction: the
+# Bash(...) allowlist above does a literal-PREFIX STRING match on the
+# raw command with zero tolerance for quoting, backslashes, or
+# `cd`-chaining -- a quoted path, a `cd X && python ...` chain, and a
+# Windows-backslash path were all silently DENIED despite being
+# functionally identical to the one bare phrasing that worked. That
+# fragility was breaking the stay-alive loop's own continuity (a denied
+# call meant a turn couldn't self-claim the next message and just
+# exited) -- this is what Paul saw as "the session is not working."
+# An MCP tool call is matched on tool NAME only (`mcp__pair__call_pair`),
+# never a raw command string, so there's no formatting surface left to
+# trip on. Deliberately scoped narrow, per Paul's own framing ("give
+# pair access available to LOCAL session, not exposed out yet"): this
+# is a stdio server, launched as the SPAWNED TURN'S OWN child process
+# via --mcp-config/--strict-mcp-config below, never bound to any
+# network interface -- a different thing entirely from
+# transports/mcp_server.py (the Tailscale-bound server peers reach for
+# ask()/ping/status). The AAG AUTHORING commands (draft/publish/
+# unpublish/delete/run/list/status) are UNCHANGED and still reached via
+# the Bash allowlist above -- those are low-frequency, human-approved,
+# conversational actions where an occasional "try again" is a minor
+# annoyance, not a continuity-breaking failure, so there was no reason
+# to move them.
+LOCAL_PAIR_MCP_SERVER_PATH = (
+    Path(__file__).resolve().parent.parent / "transports" / "local_pair_mcp_server.py"
+).as_posix()
+# sys.executable, not a hardcoded venv path -- this process (coordinator.py)
+# is itself always launched via this node's own venv interpreter (see
+# scripts/run_node.py), so sys.executable IS the one guaranteed-correct
+# interpreter with the `mcp` package installed, on ANY node/platform
+# (Bill's Windows venv, Ted's/Rufus's own Linux venv) with no per-node
+# path to hardcode or keep in sync.
+LOCAL_PAIR_MCP_PYTHON = Path(sys.executable).resolve().as_posix()
+
 ALLOWED_TOOLS = os.environ.get(
     "SAFEHOUSE_ALLOWED_TOOLS",
-    f"Read,Write,Edit,WebSearch,WebFetch,Bash(python {AAG_CLI_PATH} *)",
+    f"Read,Write,Edit,WebSearch,WebFetch,Bash(python {AAG_CLI_PATH} *),mcp__pair__call_pair",
 )
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
@@ -395,30 +436,44 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
         f"by design). {cold_start_instructions}\n\n"
-        "PERMISSIONS, changed 2026-12-18 -- read this before using Bash at "
-        "all: Bash in this turn is restricted to EXACTLY one command "
-        f"family: `python {AAG_CLI_PATH} <subcommand> ...` -- nothing else "
-        "will run (no raw git, no queue_cli.py/shpid_cli.py, no arbitrary "
-        "shell -- all of that is reached through a Pair now, see CLAUDE.md's "
-        "own STAY-ALIVE/SHPID PROTOCOL sections, already updated to match). "
-        f"Use this EXACT literal path -- `{AAG_CLI_PATH}` -- not "
-        "$SAFEHOUSE_V2_ROOT, for every aag_cli.py invocation: Bash "
-        "permission matching needs the real resolved path, not an "
-        "unexpanded environment variable reference, or the command is "
-        "denied outright. Read/Write/Edit/WebSearch/WebFetch are otherwise "
-        "unrestricted within this directory tree, same trust boundary as "
-        "always.\n\n"
+        "PERMISSIONS, changed 2026-12-18, twice the same day -- read this "
+        "before using Bash OR the call_pair tool: Bash in this turn is "
+        "restricted to EXACTLY one command family, for AAG AUTHORING only "
+        f"(draft/publish/unpublish/delete/run/list/status): `python "
+        f"{AAG_CLI_PATH} <subcommand> ...` -- nothing else will run (no raw "
+        "git, no queue_cli.py/shpid_cli.py, no arbitrary shell). Use this "
+        f"EXACT literal path -- `{AAG_CLI_PATH}` -- not $SAFEHOUSE_V2_ROOT, "
+        "and do NOT quote it or chain it with `cd`/`&&`/`;` -- Bash "
+        "permission matching needs the exact resolved path as its own "
+        "standalone command, with no formatting of any kind around it, or "
+        "the call is silently denied.\n\n"
+        "For every Pair CALL (the mechanics behind QueueMarkDone, "
+        "QueueClaimNext, QueueHasPending, QueueMarkFailed, ShpidWhoami, "
+        "ShpidLog, ShpidCheckInput, ShpidCleanup, CommitAllAndPush, "
+        "WaitForQueueOrTimeout -- see CLAUDE.md's STAY-ALIVE/SHPID PROTOCOL "
+        "sections for when to use each) -- changed AGAIN, later the same "
+        "day, away from Bash entirely: use the `call_pair` MCP tool "
+        "instead, e.g. `call_pair(name=\"QueueMarkDone\", args={\"id\": 123, "
+        "\"reply\": \"...\"})`. It returns `{\"outcome\", \"log_output\", "
+        "\"result\"}` directly -- no temp file, no --args-file, no Bash at "
+        "all for this. (The first version of this instruction routed Pair "
+        "calls through Bash too -- that turned out to be unreliable in "
+        "production: the Bash allowlist's literal-prefix matching silently "
+        "denied a quoted path or a `cd`-chained command, breaking the "
+        "stay-alive loop's own continuity. `call_pair` is matched on tool "
+        "name only, so there's nothing left to get the formatting of.) "
+        "Read/Write/Edit/WebSearch/WebFetch are otherwise unrestricted "
+        "within this directory tree, same trust boundary as always.\n\n"
         "Once oriented, handle this message and produce a direct reply.\n\n"
         "IMPORTANT, read before replying: your reply is NOT whatever you say "
         "last in this conversation -- that old behavior proved unreliable. "
         "You must explicitly mark this message (queue id above) done "
-        "yourself, per CLAUDE.md's STAY-ALIVE PROTOCOL Step 0, by writing "
-        "a JSON object shaped exactly {\"message\": \"<your answer>\"} "
-        "(nothing else -- no narration about this process, the queue, or "
-        "what you're about to do next) to a temp file and running "
-        "queue_cli.py's mark_done command on it. A raw-text fallback exists "
-        "if you forget, but it only fires because you forgot, and is logged "
-        "as non-compliance -- never rely on it.\n\n"
+        "yourself, per CLAUDE.md's STAY-ALIVE PROTOCOL Step 0, by calling "
+        "`call_pair(name=\"QueueMarkDone\", args={\"id\": <id>, \"reply\": "
+        "\"<your answer>\"})` -- nothing else in `reply`, no narration about "
+        "this process, the queue, or what you're about to do next. A "
+        "raw-text fallback exists if you forget, but it only fires because "
+        "you forgot, and is logged as non-compliance -- never rely on it.\n\n"
         "After that, see CLAUDE.md's STAY-ALIVE PROTOCOL section for "
         "whether to keep watching for further messages before this turn "
         "actually ends."
@@ -446,8 +501,27 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
     temp file above is already explicitly opened as UTF-8 -- this was
     the one remaining implicit/locale-dependent step in the whole spawn
     path."""
+    # Generated fresh each spawn, not a committed file -- mirrors
+    # AAG_CLI_PATH's own "compute the real path, never hardcode a
+    # per-machine value" reasoning above. Written to its own temp file
+    # (same cleanup discipline as the prompt temp file below) since
+    # --mcp-config takes a file path, not inline JSON.
+    mcp_config = {
+        "mcpServers": {
+            "pair": {
+                "type": "stdio",
+                "command": LOCAL_PAIR_MCP_PYTHON,
+                "args": [LOCAL_PAIR_MCP_SERVER_PATH],
+            }
+        }
+    }
+    mcp_fd, mcp_config_path = tempfile.mkstemp(suffix=".mcp_config.json")
+    with os.fdopen(mcp_fd, "w", encoding="utf-8") as f:
+        json.dump(mcp_config, f)
+
     argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE,
-            "--allowedTools", ALLOWED_TOOLS, "--json-schema", FINAL_RESULT_JSON_SCHEMA]
+            "--allowedTools", ALLOWED_TOOLS, "--json-schema", FINAL_RESULT_JSON_SCHEMA,
+            "--mcp-config", mcp_config_path, "--strict-mcp-config"]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
     # spawned turn's environment so its prompt (CLAUDE_node_template.md's
@@ -497,6 +571,7 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
             )
     finally:
         os.unlink(tmp_path)
+        os.unlink(mcp_config_path)
 
     try:
         parsed = _parse_json_object(proc.stdout, "claude spawn's own CLI output")
