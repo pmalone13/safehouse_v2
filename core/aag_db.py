@@ -67,6 +67,26 @@ def _connect() -> sqlite3.Connection:
             log_output TEXT
         )
     """)
+    # Added 2026-12-18 -- SYSTEM vs LOCAL Pairs (Paul's own naming,
+    # matching bayhouse's "Pairing" concept). A 'system' entry is defined
+    # as versioned source under safehouse_v2/system_pairs/<name>/ --
+    # reviewed and approved once, directly in that repo (by Paul and the
+    # bayhouse architect session together), then synced into every
+    # node's own aag.db automatically on redeploy (core/aag_system_sync.py)
+    # -- no per-node live message-approval needed, since that approval
+    # already happened at the source. A 'local' entry (the default, and
+    # the ONLY kind that existed before this column) is exactly today's
+    # flow: authored live by a spawned conversational turn, LLM-evaluated,
+    # and published only on Paul's own explicit approval
+    # (config.aag_authorized_approvers) -- completely unchanged.
+    # Plain ALTER TABLE ADD COLUMN guarded by a PRAGMA check since
+    # SQLite has no "ADD COLUMN IF NOT EXISTS" -- this file's own
+    # CREATE TABLE IF NOT EXISTS above never runs again once the table
+    # already exists, so a fresh column has to be added this way for
+    # every node's already-existing aag.db.
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(aag_entries)").fetchall()}
+    if "origin" not in existing_cols:
+        conn.execute("ALTER TABLE aag_entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'local'")
     conn.commit()
     return conn
 
@@ -76,18 +96,21 @@ def _now() -> str:
 
 
 def draft(name: str, description: str, python_code: str, created_by: str,
-          trigger_type: str = "", trigger_config: dict | None = None) -> None:
+          trigger_type: str = "", trigger_config: dict | None = None,
+          origin: str = "local") -> None:
     """Creates a new entry in 'draft' status, or overwrites an existing
     one's draft fields (re-drafting resets verification_status back to
     'draft' -- a prior evaluation/approval never silently carries over
-    onto genuinely different code)."""
+    onto genuinely different code). `origin` defaults to 'local' (every
+    pre-2026-12-18 caller, and every live-authored Pair, is unaffected);
+    only core/aag_system_sync.py passes origin='system'."""
     conn = _connect()
     now = _now()
     conn.execute("""
         INSERT INTO aag_entries
             (name, description, python_code, verification_status, trigger_type,
-             trigger_config, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?)
+             trigger_config, created_by, created_at, updated_at, origin)
+        VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET
             description = excluded.description,
             python_code = excluded.python_code,
@@ -96,9 +119,10 @@ def draft(name: str, description: str, python_code: str, created_by: str,
             evaluation_message = NULL,
             trigger_type = excluded.trigger_type,
             trigger_config = excluded.trigger_config,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            origin = excluded.origin
     """, (name, description, python_code, trigger_type,
-          json.dumps(trigger_config or {}), created_by, now, now))
+          json.dumps(trigger_config or {}), created_by, now, now, origin))
     conn.commit()
     conn.close()
 
@@ -118,9 +142,24 @@ def get(name: str) -> dict | None:
 
 def list_entries() -> list[dict]:
     conn = _connect()
-    rows = conn.execute("SELECT name, verification_status, trigger_type FROM aag_entries ORDER BY name").fetchall()
+    rows = conn.execute(
+        "SELECT name, verification_status, trigger_type, origin FROM aag_entries ORDER BY name"
+    ).fetchall()
     conn.close()
-    return [{"name": r[0], "verification_status": r[1], "trigger_type": r[2]} for r in rows]
+    return [{"name": r[0], "verification_status": r[1], "trigger_type": r[2], "origin": r[3]} for r in rows]
+
+
+def list_by_origin(origin: str) -> list[dict]:
+    """Added for core/aag_system_sync.py's reconciliation step -- finds
+    every currently-published 'system' entry so one whose source folder
+    has since been removed from safehouse_v2/system_pairs/ can be
+    retired."""
+    conn = _connect()
+    rows = conn.execute(
+        "SELECT name, verification_status FROM aag_entries WHERE origin = ?", (origin,)
+    ).fetchall()
+    conn.close()
+    return [{"name": r[0], "verification_status": r[1]} for r in rows]
 
 
 def set_evaluation(name: str, verdict: str, message: str) -> None:

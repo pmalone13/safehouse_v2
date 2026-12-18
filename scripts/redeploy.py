@@ -18,17 +18,30 @@ PYTHON = sys.executable
 
 
 def main() -> None:
-    print("1/3 stopping any running services...")
+    print("1/4 stopping any running services...")
     subprocess.run([PYTHON, "scripts/stop_node.py"], cwd=str(REPO_ROOT))
 
-    print("2/3 git pull...")
+    print("2/4 git pull...")
     result = subprocess.run(["git", "pull"], cwd=str(REPO_ROOT), capture_output=True, text=True)
     print(result.stdout)
     if result.returncode != 0:
         print(f"git pull failed, not restarting:\n{result.stderr}")
         sys.exit(1)
 
-    print("3/3 starting services (detached)...")
+    # Added 2026-12-18 -- syncs safehouse_v2/system_pairs/ (whatever this
+    # pull just brought in) into this node's own aag.db. Deliberately
+    # BEFORE starting services, not after: a System Pair must already be
+    # published before the coordinator's first post-redeploy spawn could
+    # possibly try to call it.
+    print("3/4 syncing system Pairs...")
+    sync_result = subprocess.run([PYTHON, "scripts/sync_system_pairs.py"], cwd=str(REPO_ROOT),
+                                  capture_output=True, text=True)
+    print(sync_result.stdout)
+    if sync_result.returncode != 0:
+        print(f"system Pair sync failed, not restarting:\n{sync_result.stderr}")
+        sys.exit(1)
+
+    print("4/4 starting services (detached)...")
     # Detached so this script can exit without taking run_node.py's
     # children down with it -- the flag names differ by platform.
     if sys.platform == "win32":

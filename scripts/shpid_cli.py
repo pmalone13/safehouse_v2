@@ -20,163 +20,43 @@ Commands:
 
 See CLAUDE_node_template.md's SHPID PROTOCOL section for how a
 spawned turn is expected to use these four commands.
+
+A thin CLI wrapper, 2026-12-18 -- the actual mechanics now live in
+core/shpid.py (a plain importable module) so core/aag_sandbox.py can
+call them directly as a ShpidWhoami/ShpidLog/ShpidCheckInput/
+ShpidCleanup system Pair, without a second CLI subprocess on top of
+whatever already invoked it. This file's own CLI interface/behavior is
+unchanged by that refactor.
 """
 import argparse
 import json
-import os
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SHPIDS_DIR = REPO_ROOT / "shpids"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-
-def _output_path(pid: int) -> Path:
-    return SHPIDS_DIR / f"shpid_{pid}"
-
-
-def _input_path(pid: int) -> Path:
-    return SHPIDS_DIR / f"shpid_{pid}_input"
-
-
-# ---------------------------------------------------------------------
-# whoami -- walk this process's own ancestry to find the real pid of the
-# `claude` binary hosting this turn. Needed because a Bash tool call
-# spawns a brand-new shell each time (this repo's own tool docs: "shell
-# state does not" persist between calls) -- the ONE thing that stays
-# constant for the whole turn is the outer `claude` process itself, so
-# that's the pid Paul would actually see running tasklist/Get-Process/ps
-# on this machine, not this short-lived python.exe's own pid.
-# ---------------------------------------------------------------------
-
-def _target_claude_path() -> str:
-    target = os.environ.get("SAFEHOUSE_CLAUDE_BIN_RESOLVED")
-    if not target:
-        raise RuntimeError(
-            "SAFEHOUSE_CLAUDE_BIN_RESOLVED is not set in this process's environment -- "
-            "whoami only works inside a turn spawned by core/coordinator.py, which sets "
-            "it. Running this by hand outside that context has no reliable target to "
-            "walk the process tree towards."
-        )
-    return target
-
-
-def _win_process_table() -> dict[int, tuple[int, str]]:
-    """pid -> (ppid, executable_path_or_empty)."""
-    out = subprocess.check_output(
-        ["powershell", "-NoProfile", "-Command",
-         "Get-CimInstance Win32_Process | "
-         "Select-Object ProcessId,ParentProcessId,ExecutablePath | ConvertTo-Json -Compress"],
-        text=True,
-    )
-    data = json.loads(out)
-    if isinstance(data, dict):
-        data = [data]
-    table: dict[int, tuple[int, str]] = {}
-    for row in data:
-        table[int(row["ProcessId"])] = (int(row["ParentProcessId"] or 0), row.get("ExecutablePath") or "")
-    return table
-
-
-def _find_own_claude_pid_windows(target_path: str) -> int:
-    table = _win_process_table()
-    target_norm = os.path.normcase(os.path.abspath(target_path))
-    cur = os.getpid()
-    seen: set[int] = set()
-    for _ in range(64):
-        if cur in seen or cur not in table:
-            break
-        seen.add(cur)
-        ppid, exe_path = table[cur]
-        if exe_path and os.path.normcase(os.path.abspath(exe_path)) == target_norm:
-            return cur
-        if ppid == 0 or ppid == cur:
-            break
-        cur = ppid
-    raise RuntimeError(
-        f"could not find an ancestor process matching {target_path!r} by walking up from "
-        f"pid {os.getpid()} -- is this really running inside a coordinator-spawned turn?"
-    )
-
-
-def _find_own_claude_pid_posix(target_path: str) -> int:
-    target_real = os.path.realpath(target_path)
-    cur = os.getpid()
-    seen: set[int] = set()
-    for _ in range(64):
-        if cur in seen or cur <= 1:
-            break
-        seen.add(cur)
-        try:
-            exe_real = os.path.realpath(f"/proc/{cur}/exe")
-        except OSError:
-            exe_real = ""
-        if exe_real == target_real:
-            return cur
-        try:
-            stat_text = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
-            # comm (field 2) is parenthesized and may itself contain
-            # spaces/parens -- split on the LAST ")" to get past it
-            # reliably before splitting the rest on whitespace.
-            after_comm = stat_text.rsplit(")", 1)[1].split()
-            ppid = int(after_comm[1])  # state is after_comm[0], ppid is after_comm[1]
-        except (OSError, IndexError, ValueError):
-            break
-        cur = ppid
-    raise RuntimeError(
-        f"could not find an ancestor process matching {target_path!r} by walking up from "
-        f"pid {os.getpid()} -- is this really running inside a coordinator-spawned turn?"
-    )
+from core import shpid
 
 
 def cmd_whoami(args) -> int:
-    target = _target_claude_path()
-    if sys.platform == "win32":
-        pid = _find_own_claude_pid_windows(target)
-    else:
-        pid = _find_own_claude_pid_posix(target)
-    print(pid)
+    print(shpid.whoami())
     return 0
 
 
 def cmd_log(args) -> int:
-    SHPIDS_DIR.mkdir(parents=True, exist_ok=True)
-    line = f"{datetime.now(timezone.utc).isoformat()} pid={args.pid} {args.message}\n"
-    with open(_output_path(args.pid), "a", encoding="utf-8") as f:
-        f.write(line)
+    shpid.log(args.pid, args.message)
     return 0
 
 
 def cmd_check_input(args) -> int:
-    path = _input_path(args.pid)
-    if not path.exists():
-        print("null")
-        return 0
-    raw = path.read_text(encoding="utf-8")
-    message = raw
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict) and "message" in parsed:
-            message = parsed["message"]
-        else:
-            print(f"WARNING: {path.name} parsed as JSON but had no 'message' key -- "
-                  f"using the raw file content instead.", file=sys.stderr)
-    except json.JSONDecodeError:
-        print(f"WARNING: {path.name} was not valid JSON (expected "
-              f"{{\"message\": \"...\"}}) -- using the raw file content instead.", file=sys.stderr)
-    # Consumed, one-shot -- deleted immediately so a second check_input
-    # call (the next checkpoint) never replays the same operator message.
-    path.unlink()
-    print(json.dumps({"message": message}))
+    message = shpid.check_input(args.pid)
+    print(json.dumps({"message": message} if message is not None else None))
     return 0
 
 
 def cmd_cleanup(args) -> int:
-    path = _output_path(args.pid)
-    if path.exists():
-        path.unlink()
+    removed = shpid.cleanup(args.pid)
+    if removed:
         print(f"shpid {args.pid}: activity file removed.")
     else:
         print(f"shpid {args.pid}: activity file already absent, nothing to remove.")

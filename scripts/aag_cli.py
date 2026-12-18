@@ -16,14 +16,22 @@ Commands:
   unpublish <name> --requested-by EMAIL   (stops firing; code stays certified, re-publish anytime)
   delete <name> --requested-by EMAIL      (full removal, not reversible)
   run <name> [--actor EMAIL] [--trigger-type manual]
+  call <name> --args-file PATH [--actor EMAIL]
+               (parameterized invocation -- see core/aag_runner.py's
+               call_entry(); prints {"outcome", "log_output", "result"}
+               as JSON, for a caller to parse, rather than the
+               human-prose `run` prints)
   list
   status <name>
 
 Every command prints a short, human-readable summary to stdout -- this
 is deliberately meant to be relayed near-verbatim as part of the
 calling turn's own reply to Paul, not just a machine-readable blob.
+`call` is the one exception -- its output is JSON, meant to be parsed,
+not relayed verbatim.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -183,13 +191,45 @@ def cmd_run(args) -> int:
     return 0 if result["outcome"] == "done" else 1
 
 
+def cmd_call(args) -> int:
+    """Added 2026-12-18 -- the parameterized counterpart to `run`, for
+    the System Pairs replacing this node's raw Bash calls to
+    queue_cli.py/shpid_cli.py/git (CommitAllAndPush, QueueClaimNext,
+    etc.) -- see core/aag_runner.py's call_entry(). Unlike every other
+    command here, output is JSON meant to be parsed by the calling
+    turn, not relayed verbatim to Paul."""
+    config = load_config()
+    try:
+        call_args = json.loads(Path(args.args_file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"outcome": "error", "log_output": f"could not read/parse --args-file: {exc}",
+                           "result": None}))
+        return 1
+    result = aag_runner.call_entry(args.name, args.actor or "manual", call_args,
+                                    config.projects_dir, legacy_project_dir=config.legacy_project_dir,
+                                    notify_address=config.aag_notify_address)
+    try:
+        print(json.dumps(result))
+    except TypeError:
+        # The entry's own code assigned something non-JSON-serializable
+        # to `result` -- surface that as a loud, explicit error rather
+        # than silently dropping the call's own outcome/log_output.
+        print(json.dumps({"outcome": "error",
+                           "log_output": f"{result['log_output']}\n(additionally: this entry's "
+                                         f"own `result` value was not JSON-serializable)",
+                           "result": None}))
+        return 1
+    return 0 if result["outcome"] == "done" else 1
+
+
 def cmd_list(args) -> int:
     entries = aag_db.list_entries()
     if not entries:
         print("No AAG entries on this node.")
         return 0
     for e in entries:
-        print(f"{e['name']}: {e['verification_status']} (trigger={e['trigger_type'] or 'none'})")
+        print(f"{e['name']}: {e['verification_status']} (trigger={e['trigger_type'] or 'none'}, "
+              f"origin={e['origin']})")
     return 0
 
 
@@ -199,6 +239,7 @@ def cmd_status(args) -> int:
         print(f"ERROR: no such AAG entry: {args.name!r}")
         return 1
     print(f"name: {entry['name']}")
+    print(f"origin: {entry['origin']}")
     print(f"verification_status: {entry['verification_status']}")
     print(f"description: {entry['description']}")
     print(f"trigger_type: {entry['trigger_type']} {entry['trigger_config']}")
@@ -246,6 +287,12 @@ def main() -> int:
     p_run.add_argument("--actor", default="")
     p_run.add_argument("--trigger-type", default="manual")
     p_run.set_defaults(func=cmd_run)
+
+    p_call = sub.add_parser("call")
+    p_call.add_argument("name")
+    p_call.add_argument("--args-file", required=True)
+    p_call.add_argument("--actor", default="")
+    p_call.set_defaults(func=cmd_call)
 
     p_list = sub.add_parser("list")
     p_list.set_defaults(func=cmd_list)

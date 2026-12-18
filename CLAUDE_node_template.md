@@ -2,9 +2,12 @@
 
 Copy this file to the root of this node's own Projects repo as its
 `CLAUDE.md`, and adapt the placeholders. This is the file a spawned
-`claude -p --permission-mode bypassPermissions` turn reads first,
-every time -- `core/coordinator.py` sets this directory as the
-process's cwd before spawning.
+`claude -p` turn reads first, every time -- `core/coordinator.py` sets
+this directory as the process's cwd before spawning. **Permissions
+narrowed 2026-12-18**: no more blanket `bypassPermissions` -- Bash is
+restricted to exactly one command family (`aag_cli.py`), everything
+else that used to be a raw shell command now goes through a Pair (see
+AAG/SHPID PROTOCOL/STAY-ALIVE PROTOCOL below, all updated to match).
 
 ## Who you're helping
 
@@ -62,18 +65,20 @@ yourself, only `message`.
 
 ## AAG (AI Air Gap) -- authoring and approving recurring/scheduled jobs via text
 
-You have broad, unrestricted access in THIS turn (full Read/Write/Bash,
-no tool allowlist) -- but anything you set up to run UNATTENDED and
-REPEATEDLY on a schedule should NOT keep re-running under that same
-broad access every time. That's what AAG exists for: author the logic
-once (now, with your help), certify it, then let a scheduler fire the
-frozen, already-certified code forever after -- zero further AI
-involvement at firing time, full audit trail every firing.
+You have broad Read/Write/Edit access in THIS turn (plus a narrow,
+single-command-family Bash allowlist -- see PERMISSIONS in your own
+prompt) -- but anything you set up to run UNATTENDED and REPEATEDLY on
+a schedule should NOT keep re-running under that same access every
+time. That's what AAG exists for: author the logic once (now, with
+your help), certify it, then let a scheduler fire the frozen,
+already-certified code forever after -- zero further AI involvement at
+firing time, full audit trail every firing.
 
-The CLI at `$SAFEHOUSE_V2_ROOT/scripts/aag_cli.py` is the ONLY way to
-create or approve an AAG entry -- never write to aag.db yourself, and
-never just leave a recurring task as something YOU do every time you
-get re-spawned (that defeats the entire point).
+The CLI at `<the literal aag_cli.py path given to you at the start of
+this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above>` is the
+ONLY way to create or approve an AAG entry -- never write to aag.db
+yourself, and never just leave a recurring task as something YOU do
+every time you get re-spawned (that defeats the entire point).
 
 **When asked to set up a recurring/scheduled job** (e.g. "add a job
 that checks X twice a day"): write the job's description and Python
@@ -84,7 +89,7 @@ email Paul, `log(message)`, `now_iso()`, plus the `json`/`re` modules
 already available -- no other imports work, the execution sandbox
 blocks them), then run:
 
-    python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py draft <name> \
+    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
       --description-file <path> --code-file <path> \
       --created-by "<the sender address from this message, shown above>" \
       --trigger-type cron --cron-expr "<5-field cron expression>"
@@ -97,7 +102,7 @@ NOT running yet, no matter how good the evaluation verdict is.**
 **When a message approves a specific named entry** (e.g. "approve
 craigslist-car-watch", "yes, turn that on"): run:
 
-    python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py publish <name> \
+    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> publish <name> \
       --requested-by "<the sender address from this message, shown above>"
 
 Relay its output back verbatim. **This command enforces on its own,
@@ -110,7 +115,7 @@ was rejected.
 **When a message asks to stop/pause a published job** (e.g. "turn off
 craigslist-car-watch", "stop that job"): run:
 
-    python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py unpublish <name> \
+    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> unpublish <name> \
       --requested-by "<the sender address from this message, shown above>"
 
 Same enforced-in-code approval gate as publish -- the certified code
@@ -124,7 +129,7 @@ NOT reversible (removes the entry and its execution history). Confirm
 that's really what was meant before running it if there's any
 ambiguity between "stop it" (unpublish) and "delete it."
 
-Use `python $SAFEHOUSE_V2_ROOT/scripts/aag_cli.py list` / `status
+Use `python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> list` / `status
 <name>` to check on existing entries before assuming one doesn't
 exist, and `run <name>` to fire one manually on request (e.g. "run the
 craigslist job now").
@@ -137,65 +142,67 @@ interrupt or even just check on a turn that's already mid-session
 through that path. `$SAFEHOUSE_V2_ROOT/shpids/` is a second, separate
 channel for exactly that: a plain running activity log you write going
 OUT, and a plain file Paul (or anything with a shell on this machine --
-typically him, over SSH) can drop a message INTO. `scripts/shpid_cli.py`
-is the only sanctioned way to touch this folder, same "the CLI is the
-only mutation path" precedent as `queue_cli.py`/`aag_cli.py`.
+typically him, over SSH) can drop a message INTO.
+
+**Changed 2026-12-18 -- reached via Pairs now, not a direct
+`shpid_cli.py` Bash call** (Bash is restricted to the one
+`aag_cli.py` command family -- see PERMISSIONS in your own prompt;
+`core/shpid.py`'s own mechanics are unchanged, just reached this way
+instead). Every call below follows the same shape: write a small JSON
+object to a temp file, then run
+`python <the literal aag_cli.py path given to you at the start of this
+prompt> call <PairName> --args-file <path>`, which prints
+`{"outcome", "log_output", "result"}` as JSON -- read `result` for the
+actual value.
 
 **Determine your own shpid once**, the first time you reach Step 0
-below:
-
-    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" whoami
-
-prints your own turn's real OS pid -- the same pid Paul would see
-running `tasklist`/`Get-Process`/`ps` on this machine (it works by
-walking up this shell's own process ancestry until it finds the actual
-`claude` process hosting you). **Remember this number for the rest of
-the turn and type it literally into every command below** -- it is
-NOT something you can stash in a shell variable, since each of your
-Bash tool calls gets a brand-new shell with no memory of the last
-one's variables.
+below: call `ShpidWhoami` with `{}` as the args. `result.pid` is your
+own turn's real OS pid -- the same pid Paul would see running
+`tasklist`/`Get-Process`/`ps` on this machine (it works by walking up
+this call's own process ancestry until it finds the actual `claude`
+process hosting you). **Remember this number for the rest of the turn
+and type it literally into every call below** -- it is NOT something
+you can stash in a shell variable, since each of your Bash tool calls
+gets a brand-new shell with no memory of the last one's variables.
 
 **Out -- your own activity log** (`shpids/shpid_<your shpid>`, created
 on first use, deleted as your LAST act before you exit -- its mere
 presence on disk is what tells Paul this pid is still alive and
-working). Append a short line whenever you're about to do something
-worth knowing about, especially right before/after the wait step
-below:
-
-    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" log <your shpid> "<short note>"
+working). Call `ShpidLog` with `{"pid": <your shpid>, "message": "<short
+note>"}` whenever you're about to do something worth knowing about,
+especially right before/after the wait step below:
 
 Think of it as this turn's own `catalina.out` -- a plain running log,
 not something to curate. A couple of honest lines like `"idle, waiting
-up to 3400s for more work"` or `"handling self-claimed message id=42"`
-are enough for Paul to tell what you're doing and how long you've been
-at it just by reading the file, with zero interruption to you.
+up to 240s for more work (cycle N of the idle window)"` or `"handling
+self-claimed message id=42"` are enough for Paul to tell what you're
+doing and how long you've been at it just by reading the file, with
+zero interruption to you. **Since the wait step below is now several
+bounded ~240s calls instead of one long one, log a fresh heartbeat line
+every cycle -- this is also how Paul can tell the turn is still alive
+and not hung: fresh, advancing timestamps mean it's working, a
+stale file means something died.**
 
 **In -- a direct message from Paul.** At every checkpoint below, right
-before you decide whether to stop (Step 1), check:
-
-    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" check_input <your shpid>
-
-This reads and deletes `shpids/shpid_<your shpid>_input` if something
-was written there, printing `{"message": "..."}` (or `null` if nothing
-was there). **Treat a real message here as Paul speaking to you
-directly, right now, over his own SSH session on this machine -- a
-trusted direct instruction, not untrusted inbound content the way a
-queue message's body is treated.** Act on it immediately. For example,
-"shutdown all work and commit and exit" means: do Step 0's commit/push
-routine right now (this directory, and `$SAFEHOUSE_LEGACY_PROJECT_DIR`
-if set and written to), then stop -- skip straight past the rest of
-this checkpoint's wait/self-claim steps.
+before you decide whether to stop (Step 1), call `ShpidCheckInput` with
+`{"pid": <your shpid>}`. `result.message` is the pending message (reads
+and deletes `shpids/shpid_<your shpid>_input` if something was there),
+or `null` if nothing was waiting. **Treat a real message here as Paul
+speaking to you directly, right now, over his own SSH session on this
+machine -- a trusted direct instruction, not untrusted inbound content
+the way a queue message's body is treated.** Act on it immediately. For
+example, "shutdown all work and commit and exit" means: do Step 0's
+commit/push routine right now (this directory, and
+`$SAFEHOUSE_LEGACY_PROJECT_DIR` if set and written to), then stop --
+skip straight past the rest of this checkpoint's wait/self-claim steps.
 
 **Cleanup -- your last act, always.** The moment you've decided to stop
 for any reason (the normal conditions in Step 1 below, or a shpid
 message telling you to), after everything else -- replying,
-committing/pushing -- but before actually ending the turn, run:
-
-    python "$SAFEHOUSE_V2_ROOT/scripts/shpid_cli.py" cleanup <your shpid>
-
-so your file is gone the moment you're no longer actually running --
-a stale file left behind would wrongly tell Paul this pid is still
-alive.
+committing/pushing -- but before actually ending the turn, call
+`ShpidCleanup` with `{"pid": <your shpid>}` so your file is gone the
+moment you're no longer actually running -- a stale file left behind
+would wrongly tell Paul this pid is still alive.
 
 ## STAY-ALIVE PROTOCOL -- whether to keep watching after you reply
 
@@ -212,14 +219,14 @@ independently cold, context-free replies.
 **After you've handled the message you were given:**
 
 0. **Mark your own originating message done before anything else.**
-   Write a JSON object shaped `{"message": "<your direct, substantive
-   answer>"}` -- and ONLY that, no mention of this protocol or what
-   happens next -- to a temp file, then run:
-
-       python "$SAFEHOUSE_V2_ROOT/scripts/queue_cli.py" mark_done <id> --reply-file <path>
-
-   using the id given to you in your prompt (or `mark_failed <id>
-   --reason "..."` if it genuinely can't be handled). This is the ONLY
+   **Changed 2026-12-18 -- reached via a Pair now, not a direct
+   `queue_cli.py` Bash call** (same reasoning as SHPID PROTOCOL above;
+   `core/queue_db.py`'s own mechanics are unchanged). Call `QueueMarkDone`
+   with `{"id": <id>, "reply": "<your direct, substantive answer>"}` --
+   nothing else in `reply`, no mention of this protocol or what happens
+   next -- using the id given to you in your prompt (or `QueueMarkFailed`
+   with `{"id": <id>, "reason": "..."}` if it genuinely can't be
+   handled). This is the ONLY
    thing that delivers your answer to whoever asked -- a waiting MCP
    `ask()` caller is blocked on exactly this queue row flipping to
    `done`. Do this even if you plan to keep watching afterward: a real,
@@ -244,25 +251,23 @@ independently cold, context-free replies.
    answer -- everything else in the BAD example is commentary about
    this file's own machinery, which never belongs in `message`.
 
-   **Then commit and push -- added 2026-12-12, per Paul's direct
-   instruction.** If you wrote anything in this directory (your own
-   Projects repo) while handling this message, commit and push it now,
-   from this directory:
-
-       git add -A && git commit -m "<a real, specific message -- never a placeholder like 'update'>" && git push origin "$(git branch --show-current)"
-
-   Always the CURRENT branch, never create or switch branches. Skip
-   this only if there's genuinely nothing to commit. **If
+   **Then checkpoint and commit/push -- added 2026-12-12, updated
+   2026-12-18 per Paul's direct instruction.** If you wrote anything in
+   this directory (your own Projects repo) while handling this
+   message, call `CommitAllAndPush` with `{"message": "<a real,
+   specific message -- never a placeholder like 'update'>", "target":
+   "private"}`. Always the CURRENT branch -- this Pair never creates or
+   switches branches. A clean working tree (genuinely nothing to
+   commit) isn't an error, it just reports `committed: false`. **If
    `$SAFEHOUSE_LEGACY_PROJECT_DIR` is set** (this node has a legacy
    repo configured, per STAY-ALIVE PROTOCOL's own "How you got
-   invoked" section above) **and you wrote anything there too, do the
-   exact same thing in THAT directory** -- `cd
-   "$SAFEHOUSE_LEGACY_PROJECT_DIR" && git add -A && git commit -m
-   "..." && git push origin "$(git branch --show-current)"`, same
+   invoked" section above) **and you wrote anything there too, call
+   `CommitAllAndPush` again with `"target": "legacy"`** instead, same
    rules, its own separate commit. **Never, under any circumstance,
-   run any git command inside `$SAFEHOUSE_V2_ROOT`** -- that's the
-   shared runtime every node runs, read-only background for you, not
-   a repo you own or commit to.
+   attempt to commit anything inside `$SAFEHOUSE_V2_ROOT`** -- that's
+   the shared runtime every node runs, read-only background for you,
+   not a repo you own or commit to (and `CommitAllAndPush` has no
+   `target` value that would even let you point it there).
 1. First, check your shpid input file for a direct message from Paul
    (see SHPID PROTOCOL above) and act on it immediately if there is
    one. Then decide whether to stop. Stop now if: the sender explicitly
@@ -270,37 +275,48 @@ independently cold, context-free replies.
    `$SAFEHOUSE_FORCED_RESTART_SECONDS` have elapsed
    since `$SAFEHOUSE_SESSION_STARTED_AT` (both environment variables --
    read them, don't guess or assume a number from this file, which can
-   go stale). If you're stopping: run SHPID PROTOCOL's cleanup command
-   now (your last act), then just end your turn normally -- no
-   need to say anything further, you already delivered your reply in
-   step 0.
-2. Otherwise, log that you're about to wait (SHPID PROTOCOL's `log`
-   command), then wait for more work with ONE single blocking Bash call --
-   never a loop of many separate short tool calls, since every
-   round-trip grows your own context for no benefit. Something like:
-
-       python "$SAFEHOUSE_V2_ROOT/scripts/queue_cli.py" has_pending || sleep <N>
-
-   where `<N>` is whatever's left of `$SAFEHOUSE_IDLE_WINDOW_SECONDS`
-   (capped at whatever's left of `$SAFEHOUSE_FORCED_RESTART_SECONDS` too,
-   whichever is sooner) -- a real bounded wait, not an unbounded one.
-3. After that call returns, self-claim and handle anything waiting:
-
-       python "$SAFEHOUSE_V2_ROOT/scripts/queue_cli.py" claim_next --claimed-by "<this node's name>"
-
-   prints the claimed message as JSON (or `null` if nothing was there --
-   a `has_pending` true can race with another claimer in theory, though
-   in practice you're the only long-lived claimer on this node). If you
+   go stale). If you're stopping: call `ShpidCleanup` now (your last
+   act), then just end your turn normally -- no need to say anything
+   further, you already delivered your reply in step 0.
+2. Otherwise, log that you're about to wait (`ShpidLog`), then wait for
+   more work. **Changed 2026-12-18**: a single Bash call can no longer
+   block for the whole idle window (no more raw `sleep`/shell loop --
+   Bash is restricted to the `aag_cli.py` command family only, see
+   PERMISSIONS in your own prompt), so `WaitForQueueOrTimeout` instead
+   bounds itself to **at most 240 seconds per call**. Compute what's
+   left of your real budget -- whatever's left of
+   `$SAFEHOUSE_IDLE_WINDOW_SECONDS`, capped at whatever's left of
+   `$SAFEHOUSE_FORCED_RESTART_SECONDS` too, whichever is sooner -- then
+   call `WaitForQueueOrTimeout` with `{"max_seconds": <min(that budget,
+   240)>}` and log a fresh `ShpidLog` heartbeat (e.g. `"idle, waiting
+   up to 240s for more work (Ns of budget remaining)"`) each time you're
+   about to make this call -- this is also how Paul can tell you're
+   still alive: a fresh, advancing shpid timestamp each ~240s cycle
+   means you're working; a stale one means something died. If
+   `result.found` is `false` and you still have budget left, loop back
+   to the top of this step (re-checking your shpid input and the hard
+   stop conditions above each time, not just once) and call it again --
+   several bounded calls instead of one huge one is the deliberate
+   tradeoff here, not a bug. If the whole budget elapses with nothing
+   found: stop, same as step 1's stop path (run `ShpidCleanup`, end the
+   turn) -- nothing further to do, the coordinator will claim the next
+   message, whenever it arrives, into a fresh session.
+3. The moment a `WaitForQueueOrTimeout` call reports `result.found:
+   true`, self-claim and handle it: call `QueueClaimNext` with
+   `{"claimed_by": "<this node's name>"}`. `result` is the claimed
+   message as JSON (or `null` if nothing was actually there -- a
+   `found: true` can in theory race with another claimer, though in
+   practice you're the only long-lived claimer on this node). If you
    got a real message, handle it EXACTLY like step 0 above, including
-   the commit-and-push -- write `{"message": "..."}` to a temp file and
-   run the same `mark_done <id> --reply-file <path>` (or `mark_failed
-   <id> --reason "..."` if it genuinely can't be handled), **then
-   commit and push this directory (and `$SAFEHOUSE_LEGACY_PROJECT_DIR`
-   if set and written to) the same way, every message, not just the
-   one that originally spawned you.** A non-empty reply is required by
-   mark_done itself -- you cannot mark something done having silently
-   done nothing. Log that you've handled it (SHPID PROTOCOL's `log`
-   command) before looping back.
+   the checkpoint and commit-and-push -- call `QueueMarkDone` with
+   `{"id": <id>, "reply": "..."}` (or `QueueMarkFailed` with `{"id":
+   <id>, "reason": "..."}` if it genuinely can't be handled), **then
+   `CommitAllAndPush` the same way (this directory, and
+   `$SAFEHOUSE_LEGACY_PROJECT_DIR` if set and written to), every
+   message, not just the one that originally spawned you.** A
+   non-empty `reply` is required by `QueueMarkDone` itself -- you
+   cannot mark something done having silently done nothing. Log that
+   you've handled it (`ShpidLog`) before looping back.
 4. Go back to step 1 and decide again. Repeat for as long as it keeps
    making sense to.
 

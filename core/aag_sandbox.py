@@ -17,13 +17,14 @@ same pattern bayhouse uses for notify()/set_device_state()/json.
 """
 import json as _json_module
 import re as _re_module
+import subprocess as _subprocess_module
 import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from core import store
+from core import queue_db, shpid, store
 from core.logging_setup import get_logger
 
 log = get_logger("core.aag_sandbox")
@@ -69,7 +70,50 @@ def _now_hour_in_timezone(tz_name: str) -> int:
     return datetime.now(ZoneInfo(tz_name)).hour
 
 
-def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: str) -> dict:
+def _git_commit_and_push(projects_dir: Path, message: str) -> dict:
+    """Added 2026-12-18 for the CommitAllAndPush system Pair. `projects_dir`
+    is supplied by the TRUSTED caller (core/aag_runner.py, from
+    config.projects_dir) and is never a parameter a Pair's own code or
+    `args` can override -- this is the one thing standing between "a
+    certified Pair can checkpoint its own node's private repo" and "a
+    certified Pair can run git anywhere on this machine." Always the
+    CURRENT branch, never creates or switches branches -- same
+    convention CLAUDE_node_template.md's STAY-ALIVE PROTOCOL already
+    documents for a turn doing this by hand."""
+    def _run(*args: str) -> "_subprocess_module.CompletedProcess":
+        return _subprocess_module.run(
+            ["git", *args], cwd=str(projects_dir), capture_output=True, text=True, timeout=60,
+        )
+
+    status = _run("status", "--porcelain")
+    if status.returncode != 0:
+        raise RuntimeError(f"git status failed: {status.stderr}")
+    if not status.stdout.strip():
+        return {"committed": False, "pushed": False, "branch": None,
+                "output": "nothing to commit (working tree clean)"}
+
+    add_result = _run("add", "-A")
+    if add_result.returncode != 0:
+        raise RuntimeError(f"git add failed: {add_result.stderr}")
+
+    commit_result = _run("commit", "-m", message)
+    if commit_result.returncode != 0:
+        raise RuntimeError(f"git commit failed: {commit_result.stderr}")
+
+    branch_result = _run("branch", "--show-current")
+    branch = branch_result.stdout.strip()
+    push_result = _run("push", "origin", branch)
+    if push_result.returncode != 0:
+        raise RuntimeError(
+            f"committed locally but git push failed (branch={branch!r}): {push_result.stderr}"
+        )
+    return {"committed": True, "pushed": True, "branch": branch,
+            "output": (commit_result.stdout + push_result.stdout).strip()}
+
+
+def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: str,
+                    args: dict | None = None, projects_dir: Path | None = None,
+                    legacy_project_dir: Path | None = None) -> dict:
     state_prefix = f"aag:{entry_name}:"
 
     def get_state(key: str):
@@ -86,6 +130,27 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         notify_fn(subject, body)
         log_buffer.append(f"notify() sent: {subject!r}")
 
+    def git_commit_and_push(message: str, target: str = "private") -> dict:
+        # `target` is deliberately a closed choice ("private" or
+        # "legacy"), never a caller-supplied path -- added 2026-12-18
+        # so this one Pair covers BOTH directories CLAUDE_node_template.md's
+        # STAY-ALIVE PROTOCOL already documents committing to (this
+        # node's own Projects repo, and -- only if configured --
+        # $SAFEHOUSE_LEGACY_PROJECT_DIR), without ever letting a Pair's
+        # own code or `args` pick an arbitrary directory to run git in.
+        if target == "private":
+            directory = projects_dir
+        elif target == "legacy":
+            directory = legacy_project_dir
+        else:
+            raise RuntimeError(f"git_commit_and_push: target must be 'private' or 'legacy', got {target!r}")
+        if directory is None:
+            raise RuntimeError(
+                f"git_commit_and_push: target={target!r} has no directory configured for this call "
+                f"(this node may not have a legacy_project_dir set)"
+            )
+        return _git_commit_and_push(directory, message)
+
     return {
         "http_get": _http_get,
         "get_state": get_state,
@@ -94,6 +159,25 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "notify": notify,
         "now_iso": _now_iso,
         "now_hour_in_timezone": _now_hour_in_timezone,
+        # Added 2026-12-18 for the System Pairs replacing this node's own
+        # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
+        # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's
+        # updated STAY-ALIVE/SHPID PROTOCOL sections) -- plain direct
+        # function calls into the already-importable core.queue_db/
+        # core.shpid modules, no subprocess needed for those two.
+        # git_commit_and_push is the one that DOES shell out (git has no
+        # Python API here), always scoped to this node's own
+        # projects_dir, never a caller-supplied path.
+        "args": args or {},
+        "queue_has_pending": queue_db.has_pending,
+        "queue_claim_next": queue_db.claim_next,
+        "queue_mark_done": queue_db.mark_done,
+        "queue_mark_failed": queue_db.mark_failed,
+        "shpid_whoami": shpid.whoami,
+        "shpid_log": shpid.log,
+        "shpid_check_input": shpid.check_input,
+        "shpid_cleanup": shpid.cleanup,
+        "git_commit_and_push": git_commit_and_push,
         # Added 2026-12-06 building the real Craigslist pilot entry: a
         # wall-clock-gated entry (e.g. "only actually search at 9am/6pm
         # Eastern, even though the cron trigger itself fires hourly")
@@ -111,14 +195,34 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
     }
 
 
-def run(code: str, entry_name: str, notify_fn, trigger_type: str = "manual") -> tuple[dict, list[str]]:
+def run(code: str, entry_name: str, notify_fn, trigger_type: str = "manual",
+        args: dict | None = None, projects_dir: Path | None = None,
+        legacy_project_dir: Path | None = None) -> tuple[dict, list[str]]:
     """Executes `code` under a restricted __builtins__ with the context
     above. Returns (namespace, log_lines) -- log_lines is whatever the
     entry's own log()/notify() calls recorded, for the caller to persist
     as this firing's audit-log output. Raises AagSandboxError on any
-    compile or runtime failure."""
+    compile or runtime failure.
+
+    `args` (added 2026-12-18, for core/aag_runner.py's new call_entry())
+    is the caller-supplied argument dict for a parameterized Pair --
+    read inside the entry's own code as the `args` context dict (e.g.
+    `args["message"]`). A plain `run` (scheduled/manual, no caller
+    arguments) leaves this `{}`. `projects_dir` is likewise only needed
+    by Pairs that call `git_commit_and_push` -- see its own docstring
+    for why it's a trusted parameter, never something `args` can
+    override.
+
+    CONVENTION for returning a value from a `call`: assign a module-
+    level variable named `result` in the entry's own code -- `exec()`
+    already leaves every top-level assignment sitting in the returned
+    namespace, so core/aag_runner.py's call_entry() just reads
+    `namespace.get("result")` back out; no special "return" primitive
+    is needed."""
     log_buffer: list[str] = []
-    namespace = _build_context(entry_name, log_buffer, notify_fn, trigger_type)
+    namespace = _build_context(entry_name, log_buffer, notify_fn, trigger_type,
+                                args=args, projects_dir=projects_dir,
+                                legacy_project_dir=legacy_project_dir)
     namespace["__builtins__"] = SAFE_BUILTINS
     try:
         compiled = compile(code, f"<aag:{entry_name}>", "exec")

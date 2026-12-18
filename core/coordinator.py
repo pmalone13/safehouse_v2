@@ -155,7 +155,50 @@ def _extract_message(raw_result: str | None) -> str:
 # unchanged) error behavior is preserved rather than silently masked.
 CLAUDE_BIN = shutil.which(os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")) \
     or os.environ.get("SAFEHOUSE_CLAUDE_BIN", "claude")
-PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "bypassPermissions")
+
+# Narrowed from blanket `bypassPermissions` 2026-12-18, per Paul's direct
+# instruction: a spawn no longer gets raw/unrestricted Bash at all.
+# Everything it needs that isn't a plain Read/Write/Edit/WebSearch/
+# WebFetch call now has to go through scripts/aag_cli.py -- i.e. a
+# published Pair (System or Local), never arbitrary shell. This is the
+# same "let python call bash/system and permit through the Pair only"
+# principle the AAG system already enforces one layer down (see
+# core/aag_sandbox.py's new queue_*/shpid_*/git_commit_and_push
+# functions, and safehouse_v2/system_pairs/ for the actual Pairs this
+# unlocks -- CommitAllAndPush, QueueClaimNext/MarkDone/MarkFailed/
+# HasPending, ShpidWhoami/Log/CheckInput/Cleanup). `aag_cli.py`'s own
+# subcommands (draft/publish/unpublish/delete/run/call/list/status) are
+# ALL still reachable -- that's deliberate, not an oversight: publish/
+# unpublish/delete already enforce Paul's own approval in code
+# (config.aag_authorized_approvers), so Bash access to the CLI itself
+# doesn't weaken "no Pair gets active without my sayso" one bit, and
+# keeping the full surface preserves the existing conversational AAG-
+# authoring flow (CLAUDE_node_template.md's own AAG section) unchanged.
+# `--permission-mode dontAsk` (not the bare default) is required
+# alongside an explicit --allowedTools list for an unattended spawn --
+# same proven pattern bayhouse's own text_monitor.py/voice_monitor.py
+# reply-agent spawns already use: an unlisted tool call is denied
+# outright, never left hanging on a prompt with no human to answer it.
+PERMISSION_MODE = os.environ.get("SAFEHOUSE_PERMISSION_MODE", "dontAsk")
+
+# AAG_CLI_PATH must be forward-slash, never Path's native Windows
+# backslash form -- found live 2026-12-18: a `Bash(python C:\...\
+# aag_cli.py *)` allowlist pattern (and the matching backslash-quoted
+# command) silently never matched on this platform/CLI version,
+# denying even the exact intended call every time, while the identical
+# path with forward slashes matched reliably in repeated live spawns.
+# Also: embedding the literal `$SAFEHOUSE_V2_ROOT` env-var text inside
+# the Bash(...) pattern itself does NOT work either (tested, denied
+# every time, quoted or not) -- the permission check matches on the
+# UNEXPANDED command string, so an allowlist pattern needs the real
+# resolved path, not a variable reference, and the prompt below must
+# tell the spawn to type that exact same resolved path rather than
+# `$SAFEHOUSE_V2_ROOT` for this one specific purpose.
+AAG_CLI_PATH = (Path(__file__).resolve().parent.parent / "scripts" / "aag_cli.py").as_posix()
+ALLOWED_TOOLS = os.environ.get(
+    "SAFEHOUSE_ALLOWED_TOOLS",
+    f"Read,Write,Edit,WebSearch,WebFetch,Bash(python {AAG_CLI_PATH} *)",
+)
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
 # These two govern the IN-TURN stay-alive protocol documented in
@@ -322,11 +365,11 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
             "is authoritative. Unlike (2), which is read-only background on "
             "the shared runtime you must NEVER write to or commit, (3) IS a "
             "real second read/write/commit target, same as (1) -- per Paul's "
-            "direct instruction, this legacy repo (available at "
-            "$SAFEHOUSE_LEGACY_PROJECT_DIR too, for any bash command across "
-            "this whole session) gets the EXACT SAME commit-and-push "
-            "treatment as your own Projects repo; see STAY-ALIVE PROTOCOL "
-            "Step 0 below for exactly when/how. All three files, in that "
+            "direct instruction, this legacy repo (readable/writable at "
+            "$SAFEHOUSE_LEGACY_PROJECT_DIR via Read/Write/Edit) gets the "
+            "EXACT SAME commit-and-push treatment as your own Projects repo "
+            "-- via CommitAllAndPush's own target='legacy' argument, see "
+            "STAY-ALIVE PROTOCOL Step 0 below for exactly when/how. All three files, in that "
             "order, every cold start -- not just the first one, and not "
             "something to skip because it seems familiar."
         )
@@ -352,6 +395,19 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
         f"by design). {cold_start_instructions}\n\n"
+        "PERMISSIONS, changed 2026-12-18 -- read this before using Bash at "
+        "all: Bash in this turn is restricted to EXACTLY one command "
+        f"family: `python {AAG_CLI_PATH} <subcommand> ...` -- nothing else "
+        "will run (no raw git, no queue_cli.py/shpid_cli.py, no arbitrary "
+        "shell -- all of that is reached through a Pair now, see CLAUDE.md's "
+        "own STAY-ALIVE/SHPID PROTOCOL sections, already updated to match). "
+        f"Use this EXACT literal path -- `{AAG_CLI_PATH}` -- not "
+        "$SAFEHOUSE_V2_ROOT, for every aag_cli.py invocation: Bash "
+        "permission matching needs the real resolved path, not an "
+        "unexpanded environment variable reference, or the command is "
+        "denied outright. Read/Write/Edit/WebSearch/WebFetch are otherwise "
+        "unrestricted within this directory tree, same trust boundary as "
+        "always.\n\n"
         "Once oriented, handle this message and produce a direct reply.\n\n"
         "IMPORTANT, read before replying: your reply is NOT whatever you say "
         "last in this conversation -- that old behavior proved unreliable. "
@@ -391,7 +447,7 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
     the one remaining implicit/locale-dependent step in the whole spawn
     path."""
     argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE,
-            "--json-schema", FINAL_RESULT_JSON_SCHEMA]
+            "--allowedTools", ALLOWED_TOOLS, "--json-schema", FINAL_RESULT_JSON_SCHEMA]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
     # spawned turn's environment so its prompt (CLAUDE_node_template.md's

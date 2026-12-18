@@ -64,3 +64,39 @@ def run_entry(name: str, actor: str, trigger_type: str, notify_address: str | No
     aag_db.record_execution(name, trigger_type, actor, outcome, log_output)
     log.info("fired AAG entry %r trigger=%s actor=%s outcome=%s", name, trigger_type, actor, outcome)
     return {"outcome": outcome, "log_output": log_output}
+
+
+def call_entry(name: str, actor: str, args: dict, projects_dir, legacy_project_dir=None,
+                notify_address: str | None = None) -> dict:
+    """Added 2026-12-18 -- the parameterized counterpart to run_entry()
+    above, for a Pair that needs caller-supplied input (e.g.
+    CommitAllAndPush's own commit message, QueueMarkDone's id+reply).
+    Same certified-snapshot-only path as run_entry() (get_active(), never
+    a live draft), same audit trail (every call still records an
+    aag_executions row) -- the only real difference is threading `args`/
+    `projects_dir` into the sandbox and additionally surfacing whatever
+    the entry's own code assigned to a module-level `result` variable.
+    Returns {"outcome": "done"|"blocked"|"error", "log_output": str,
+    "result": <JSON-serializable or None>}."""
+    entry = aag_db.get_active(name)
+    if entry is None:
+        outcome, log_output = "blocked", f"no published/active snapshot for AAG entry {name!r}"
+        aag_db.record_execution(name, "call", actor, outcome, log_output)
+        return {"outcome": outcome, "log_output": log_output, "result": None}
+
+    notify_fn = _make_notify_fn(notify_address)
+    result_value = None
+    try:
+        namespace, log_lines = sandbox_run(entry["python_code"], name, notify_fn, trigger_type="call",
+                                            args=args, projects_dir=projects_dir,
+                                            legacy_project_dir=legacy_project_dir)
+        outcome = "done"
+        log_output = "\n".join(log_lines) if log_lines else "(no log output)"
+        result_value = namespace.get("result")
+    except AagSandboxError as exc:
+        outcome = "error"
+        log_output = str(exc)
+
+    aag_db.record_execution(name, "call", actor, outcome, log_output)
+    log.info("called AAG entry %r actor=%s outcome=%s", name, actor, outcome)
+    return {"outcome": outcome, "log_output": log_output, "result": result_value}
