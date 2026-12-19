@@ -234,7 +234,25 @@ LOCAL_PAIR_MCP_SERVER_PATH = (
 # interpreter with the `mcp` package installed, on ANY node/platform
 # (Bill's Windows venv, Ted's/Rufus's own Linux venv) with no per-node
 # path to hardcode or keep in sync.
-LOCAL_PAIR_MCP_PYTHON = Path(sys.executable).resolve().as_posix()
+#
+# Deliberately NO .resolve() here -- real bug, found live 2026-12-19
+# debugging Ted's own node: a Linux venv's bin/python3 is typically just
+# a SYMLINK to the base system interpreter (confirmed on ted-v2:
+# venv/bin/python3 -> /usr/bin/python3), unlike a Windows venv, which
+# copies the real exe -- this is exactly why the bug never surfaced on
+# Bill's own Windows box. sys.executable itself is already the correct,
+# full venv-prefixed path (confirmed directly: running venv/bin/python3
+# and printing sys.executable reports the venv path, unresolved) --
+# calling .resolve() on it follows the symlink straight to the system
+# interpreter, which has no idea the venv's site-packages (and therefore
+# `mcp`) exist. That made every real coordinator-spawned turn's MCP
+# "pair" server crash immediately with "ModuleNotFoundError: No module
+# named 'mcp'" (CONNECTION_CLOSED from the client's point of view, with
+# no indication of the real cause unless caught via `claude --debug=mcp`'s
+# stderr capture) -- while a manual test hardcoding the venv path
+# directly in --mcp-config worked fine, which is what made this so
+# confusing to track down.
+LOCAL_PAIR_MCP_PYTHON = Path(sys.executable).as_posix()
 
 ALLOWED_TOOLS = os.environ.get(
     "SAFEHOUSE_ALLOWED_TOOLS",
