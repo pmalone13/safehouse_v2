@@ -256,7 +256,21 @@ LOCAL_PAIR_MCP_PYTHON = Path(sys.executable).as_posix()
 
 ALLOWED_TOOLS = os.environ.get(
     "SAFEHOUSE_ALLOWED_TOOLS",
-    f"Read,Write,Edit,WebSearch,WebFetch,Bash(python {AAG_CLI_PATH} *),mcp__pair__call_pair",
+    # Real bug, found live 2026-12-19 on Ted's node: this used to
+    # hardcode the bare word "python" -- works by accident on Bill's own
+    # Windows venv (bare `python` resolves there) and on any Linux box
+    # that happens to have a python->python3 symlink, but a stock Ubuntu
+    # install has NO `python` on PATH at all, only `python3`. The spawn's
+    # own Bash allowlist does a literal-PREFIX STRING match (see
+    # AAG_CLI_PATH's docstring above), so a turn correctly using the real
+    # interpreter (`python3`) got silently denied, and the literal,
+    # allowlisted word `python` just failed outright with "command not
+    # found" -- AAG authoring (draft/publish/unpublish/delete/run/list/
+    # status) was unreachable via Bash on this node either way. Reusing
+    # LOCAL_PAIR_MCP_PYTHON (the same already-correct, already-resolved
+    # venv interpreter path used for the MCP server) fixes this the same
+    # way the sys.executable fix did -- one real path, no per-node guess.
+    f"Read,Write,Edit,WebSearch,WebFetch,Bash({LOCAL_PAIR_MCP_PYTHON} {AAG_CLI_PATH} *),mcp__pair__call_pair",
 )
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
@@ -454,17 +468,24 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
         f"by design). {cold_start_instructions}\n\n"
-        "PERMISSIONS, changed 2026-12-18, twice the same day -- read this "
-        "before using Bash OR the call_pair tool: Bash in this turn is "
-        "restricted to EXACTLY one command family, for AAG AUTHORING only "
-        f"(draft/publish/unpublish/delete/run/list/status): `python "
-        f"{AAG_CLI_PATH} <subcommand> ...` -- nothing else will run (no raw "
-        "git, no queue_cli.py/shpid_cli.py, no arbitrary shell). Use this "
-        f"EXACT literal path -- `{AAG_CLI_PATH}` -- not $SAFEHOUSE_V2_ROOT, "
-        "and do NOT quote it or chain it with `cd`/`&&`/`;` -- Bash "
-        "permission matching needs the exact resolved path as its own "
-        "standalone command, with no formatting of any kind around it, or "
-        "the call is silently denied.\n\n"
+        "PERMISSIONS, changed 2026-12-18 (twice), then again 2026-12-19 -- "
+        "read this before using Bash OR the call_pair tool: Bash in this "
+        "turn is restricted to EXACTLY one command family, for AAG "
+        "AUTHORING only (draft/publish/unpublish/delete/run/list/status): "
+        f"`{LOCAL_PAIR_MCP_PYTHON} {AAG_CLI_PATH} <subcommand> ...` -- "
+        "nothing else will run (no raw git, no queue_cli.py/shpid_cli.py, "
+        "no arbitrary shell). **Use these EXACT literal paths, both of "
+        f"them** -- `{LOCAL_PAIR_MCP_PYTHON}` as the interpreter, "
+        f"`{AAG_CLI_PATH}` as the script -- never the bare word `python` "
+        "(found live 2026-12-19: a stock Ubuntu box has no `python` on "
+        "PATH at all, only `python3`, and even `python3` would be denied "
+        "since Bash permission matching needs the exact resolved "
+        "interpreter path, not a generic command name) and never "
+        "$SAFEHOUSE_V2_ROOT for the script path. Do NOT quote either path "
+        "or chain the command with `cd`/`&&`/`;` -- Bash permission "
+        "matching needs the exact resolved command as its own standalone "
+        "invocation, with no formatting of any kind around it, or the "
+        "call is silently denied.\n\n"
         "For every Pair CALL (the mechanics behind QueueMarkDone, "
         "QueueClaimNext, QueueHasPending, QueueMarkFailed, ShpidWhoami, "
         "ShpidLog, ShpidCheckInput, ShpidCleanup, CommitAllAndPush, "
