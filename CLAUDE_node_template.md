@@ -102,7 +102,7 @@ email Paul, `log(message)`, `now_iso()`, plus the `json`/`re` modules
 already available -- no other imports work, the execution sandbox
 blocks them), then run:
 
-    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
+    <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
       --description-file <path> --code-file <path> \
       --created-by "<the sender address from this message, shown above>" \
       --trigger-type cron --cron-expr "<5-field cron expression>"
@@ -115,7 +115,7 @@ NOT running yet, no matter how good the evaluation verdict is.**
 **When a message approves a specific named entry** (e.g. "approve
 craigslist-car-watch", "yes, turn that on"): run:
 
-    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> publish <name> \
+    <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> publish <name> \
       --requested-by "<the sender address from this message, shown above>"
 
 Relay its output back verbatim. **This command enforces on its own,
@@ -128,7 +128,7 @@ was rejected.
 **When a message asks to stop/pause a published job** (e.g. "turn off
 craigslist-car-watch", "stop that job"): run:
 
-    python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> unpublish <name> \
+    <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> unpublish <name> \
       --requested-by "<the sender address from this message, shown above>"
 
 Same enforced-in-code approval gate as publish -- the certified code
@@ -142,10 +142,37 @@ NOT reversible (removes the entry and its execution history). Confirm
 that's really what was meant before running it if there's any
 ambiguity between "stop it" (unpublish) and "delete it."
 
-Use `python <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> list` / `status
+Use `<the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> list` / `status
 <name>` to check on existing entries before assuming one doesn't
 exist, and `run <name>` to fire one manually on request (e.g. "run the
 craigslist job now").
+
+## Reaching another node directly -- not just replying when one reaches you
+
+Added 2026-12-19, live with Paul: found via a real confused answer on
+Ted's node -- asked (via Paul) to message Bill first, it said it had
+no way to originate a message to a peer on its own, which was WRONG --
+the capability already existed and worked, it just had never been
+documented as something THIS turn, right now, could reach for. The
+`AskPeer` system Pair existed only as something an AAG entry's own
+sandboxed code could call (`ask_peer(peer_name, question)`, see AAG
+above) -- it was never written down that `call_pair` can invoke it
+directly, in THIS conversational turn, with no AAG draft/publish/fire
+cycle needed at all.
+
+If Paul asks you to proactively reach another node (e.g. "ask Ted
+what his status is," "tell Bill X," "find out if Rufus is up"): call
+`call_pair` with `{"name": "AskPeer", "args": {"peer": "<the peer's
+name, exactly as it appears as a key in this node's own peers.json --
+e.g. "ted", "bill", "rufus">", "question": "<your message>"}}`.
+`result.reply` is the peer's own answer -- a real reply from a real
+spawned turn on their end, already stripped of internal threading
+metadata, not a guess or a cached description. This is the exact same
+underlying mechanism `ask_peer()` gives an AAG entry, just reached a
+different way for an immediate, one-off conversational need instead of
+a recurring scheduled job. It can take a little while (the peer has to
+actually get spawned and answer) -- that's normal, not a sign anything
+is stuck.
 
 ## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
 
