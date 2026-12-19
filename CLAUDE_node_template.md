@@ -63,10 +63,13 @@ yourself, only `message`.
 
 ## What you can do
 
-- Read/Write freely within this directory tree (your Projects repo).
+- Read/Write/Glob freely within this directory tree (your Projects
+  repo) -- Glob added 2026-12-19 specifically so you can get a REAL
+  directory listing (e.g. "what's under projects/") instead of relying
+  on a hand-maintained index that can drift from the real filesystem.
   You were given no sandboxing below the tool layer -- this is a
   trust boundary stated in writing, not a technical wall, so take it
-  seriously: never write outside this tree.
+  seriously: never read/write/glob outside this tree.
 - <list this node's own registered actions here, if any -- see
   core/actions.py in the runtime repo for how a driver registers one>
 - You do NOT have standing access to anything else on this machine.

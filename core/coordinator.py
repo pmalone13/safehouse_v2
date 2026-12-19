@@ -270,7 +270,18 @@ ALLOWED_TOOLS = os.environ.get(
     # LOCAL_PAIR_MCP_PYTHON (the same already-correct, already-resolved
     # venv interpreter path used for the MCP server) fixes this the same
     # way the sys.executable fix did -- one real path, no per-node guess.
-    f"Read,Write,Edit,WebSearch,WebFetch,Bash({LOCAL_PAIR_MCP_PYTHON} {AAG_CLI_PATH} *),mcp__pair__call_pair",
+    #
+    # Glob added 2026-12-19, live with Paul: found via a real confused
+    # answer on Ted's node -- asked to list projects/, it had no tool
+    # capable of a live directory listing at all (Read needs a known
+    # file path; Bash is locked to the one aag_cli.py command family),
+    # so it fell back to a hand-maintained reference index that can
+    # drift from the real filesystem over time. Glob carries the exact
+    # same prose trust boundary as Read/Write/Edit already do (no
+    # path-level sandboxing either way -- stated in CLAUDE.md, not
+    # technically enforced), so this isn't a new risk tier, just closing
+    # a real capability gap every node had, not only Ted.
+    f"Read,Write,Edit,Glob,WebSearch,WebFetch,Bash({LOCAL_PAIR_MCP_PYTHON} {AAG_CLI_PATH} *),mcp__pair__call_pair",
 )
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
 
