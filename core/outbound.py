@@ -38,6 +38,17 @@ def send(peer: Peer, tool_name: str, gmail_service=None, **kwargs) -> str:
             f"peer '{peer.name}' is unreachable over MCP and has no usable email fallback configured"
         )
 
+    # Real gap, found live 2026-12-19 building file-send support: the
+    # email fallback below only ever encrypts a short text command, it
+    # has no attachment path at all. Silently sending a file-less
+    # message when MCP fails would lose the file without any sign
+    # anything went wrong -- raise instead, so a caller finds out now.
+    if kwargs.get("files"):
+        raise RuntimeError(
+            f"peer '{peer.name}' is unreachable over MCP and the email fallback has no file-attachment "
+            "support -- the file was NOT sent, not silently dropped"
+        )
+
     from transports import google_client
 
     key = peer.fernet_key_path.read_text().strip().encode("utf-8")

@@ -15,6 +15,7 @@ __import__, so an entry's code literally cannot `import` anything; it
 can only use whatever this module hands it directly. This is the exact
 same pattern bayhouse uses for notify()/set_device_state()/json.
 """
+import base64 as _base64_module
 import json as _json_module
 import re as _re_module
 import subprocess as _subprocess_module
@@ -168,11 +169,34 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
     # plain RuntimeError rather than silently degrading. Revisit once
     # the email-fallback's own missing-fernet-key gap (system_pairs/
     # AskPeer/description.md references the same issue) is fixed.
-    def ask_peer(peer_name: str, question: str) -> str:
+    #
+    # file_path added same day, found live: transports/mcp_server.py's
+    # own ask() tool already accepted a `files` argument end to end
+    # (payload threads straight into the receiving node's queue), but
+    # NOTHING on the sending side ever exposed a way to attach one --
+    # confirmed via `aag_cli.py status AskPeer`/`list`, no published
+    # Pair could send a file to a peer at all. file_path is resolved
+    # relative to (and must stay within) this node's own projects_dir --
+    # same trust boundary already stated for Read/Write/Edit/Glob, just
+    # enforced here in code since this runs inside a Pair's restricted
+    # sandbox rather than via the turn's own tool layer. Read as raw
+    # bytes (not text) so this works for images/zips/anything binary,
+    # not just text files.
+    def ask_peer(peer_name: str, question: str, file_path: str | None = None) -> str:
         peers = config.load_peers()
         if peer_name not in peers:
             raise RuntimeError(f"ask_peer: no such peer {peer_name!r} (known: {sorted(peers)})")
-        return outbound.send(peers[peer_name], "ask", question=question)
+        files = None
+        if file_path:
+            root = projects_dir.resolve()
+            full_path = (root / file_path).resolve()
+            if root not in full_path.parents and full_path != root:
+                raise RuntimeError(f"ask_peer: file_path {file_path!r} resolves outside this node's own directory tree")
+            if not full_path.is_file():
+                raise RuntimeError(f"ask_peer: file_path {file_path!r} does not exist or is not a file")
+            content_b64 = _base64_module.b64encode(full_path.read_bytes()).decode("ascii")
+            files = [{"filename": full_path.name, "content_bytes_b64": content_b64}]
+        return outbound.send(peers[peer_name], "ask", question=question, files=files)
 
     return {
         "http_get": _http_get,
