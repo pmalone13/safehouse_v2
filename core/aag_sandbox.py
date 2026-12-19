@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from core import queue_db, shpid, store
+from core import config, outbound, queue_db, shpid, store
 from core.logging_setup import get_logger
 
 log = get_logger("core.aag_sandbox")
@@ -151,6 +151,29 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
             )
         return _git_commit_and_push(directory, message)
 
+    # Added 2026-12-19, live with Paul: the "reach another safehouse_v2
+    # node directly" capability (core/outbound.py's send() -- Tailscale
+    # MCP first, falling back automatically to the Fernet-encrypted
+    # peer email channel) already existed as a plain library function
+    # but had no turn-callable entry point on ANY node, Bill included --
+    # confirmed by grep before writing this, not assumed. peers.json is
+    # read fresh on every call (same "never cache, Paul can edit the
+    # file with no restart" convention as core/legacy_relay.py's own
+    # email_routing_mode()), so adding/removing a peer takes effect
+    # immediately. gmail_service is deliberately not threaded through
+    # here yet -- the email fallback needs a real authenticated Gmail
+    # client this sandbox doesn't have access to, so today this only
+    # really works while the peer is reachable over Tailscale MCP (the
+    # primary path); a peer that's down on both transports raises a
+    # plain RuntimeError rather than silently degrading. Revisit once
+    # the email-fallback's own missing-fernet-key gap (system_pairs/
+    # AskPeer/description.md references the same issue) is fixed.
+    def ask_peer(peer_name: str, question: str) -> str:
+        peers = config.load_peers()
+        if peer_name not in peers:
+            raise RuntimeError(f"ask_peer: no such peer {peer_name!r} (known: {sorted(peers)})")
+        return outbound.send(peers[peer_name], "ask", question=question)
+
     return {
         "http_get": _http_get,
         "get_state": get_state,
@@ -159,6 +182,7 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "notify": notify,
         "now_iso": _now_iso,
         "now_hour_in_timezone": _now_hour_in_timezone,
+        "ask_peer": ask_peer,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
         # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's
