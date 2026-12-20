@@ -487,7 +487,10 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         # to surface it.
         f"Files attached this message: "
         f"{[{'filename': f.get('filename'), 'path': f.get('stored_path')} for f in payload.get('files', [])] or 'none'} "
-        "-- 'path' (when present) is relative to this repo's own root; use your Read tool on it directly.\n\n"
+        "-- 'path' (when present) is relative to $SAFEHOUSE_V2_ROOT (the shared runtime "
+        "directory, NOT your own Projects repo here) -- found live 2026-12-20: a real test "
+        "had to Glob its way to the right location after this said \"this repo's own root,\" "
+        "which was wrong. Join it onto $SAFEHOUSE_V2_ROOT and use your Read tool on that.\n\n"
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
         f"by design). {cold_start_instructions}\n\n"
