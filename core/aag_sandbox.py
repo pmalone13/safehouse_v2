@@ -25,8 +25,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from core import config, outbound, queue_db, shpid, store
+from core import config, envelope, outbound, queue_db, shpid, store
 from core.logging_setup import get_logger
+from transports import mcp_client
 
 log = get_logger("core.aag_sandbox")
 
@@ -182,7 +183,15 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
     # sandbox rather than via the turn's own tool layer. Read as raw
     # bytes (not text) so this works for images/zips/anything binary,
     # not just text files.
-    def ask_peer(peer_name: str, question: str, file_path: str | None = None) -> str:
+    # timeout_seconds added same day as check_peer_result below, found
+    # live: mcp_server.py's ask() tool already took a timeout_seconds
+    # argument (default 180s), but ask_peer() never exposed it, so a
+    # slower exchange (e.g. the receiving node having to process a real
+    # file attachment) could hit the default window and come back
+    # "still processing (queue id N)" with no way for the calling turn
+    # to poll for the real answer afterward -- see check_peer_result.
+    def ask_peer(peer_name: str, question: str, file_path: str | None = None,
+                 timeout_seconds: int = 180) -> str:
         peers = config.load_peers()
         if peer_name not in peers:
             raise RuntimeError(f"ask_peer: no such peer {peer_name!r} (known: {sorted(peers)})")
@@ -196,7 +205,29 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
                 raise RuntimeError(f"ask_peer: file_path {file_path!r} does not exist or is not a file")
             content_b64 = _base64_module.b64encode(full_path.read_bytes()).decode("ascii")
             files = [{"filename": full_path.name, "content_bytes_b64": content_b64}]
-        return outbound.send(peers[peer_name], "ask", question=question, files=files)
+        return outbound.send(peers[peer_name], "ask", question=question, files=files,
+                              timeout_seconds=timeout_seconds)
+
+    # Added same day as the timeout_seconds change above, found live:
+    # ask()'s own "still processing (queue id N) -- call check_result(N)"
+    # fallback message is real and correct, but nothing wrapped
+    # check_result() (also already a real tool on mcp_server.py) for a
+    # conversational turn to actually call -- confirmed live, Ted hit
+    # exactly this after a file-attached ask() timed out, with "no
+    # check_result Pair or tool available anywhere I can call." Deliberately
+    # NOT routed through core/outbound.py's send() -- that function's
+    # email-fallback branch makes no sense for a result-poll (there's
+    # nothing sensible to fall back to if the peer is unreachable; this
+    # just raises plainly instead).
+    def check_peer_result(peer_name: str, queue_id: int) -> str:
+        peers = config.load_peers()
+        if peer_name not in peers:
+            raise RuntimeError(f"check_peer_result: no such peer {peer_name!r} (known: {sorted(peers)})")
+        peer = peers[peer_name]
+        if not peer.tailscale_ip:
+            raise RuntimeError(f"check_peer_result: peer {peer_name!r} has no tailscale_ip configured")
+        raw = mcp_client.call_tool(peer.tailscale_ip, peer.mcp_port, "check_result", queue_id=queue_id)
+        return envelope.parse(raw)["message"] if isinstance(raw, str) else raw
 
     return {
         "http_get": _http_get,
@@ -207,6 +238,7 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "now_iso": _now_iso,
         "now_hour_in_timezone": _now_hour_in_timezone,
         "ask_peer": ask_peer,
+        "check_peer_result": check_peer_result,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
         # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's

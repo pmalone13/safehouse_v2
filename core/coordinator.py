@@ -475,7 +475,19 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         f"A new message has arrived on channel '{msg['channel']}' from "
         f"'{msg['source']}' (queue id {msg['id']}) for node '{node_name}'.{tag_note}\n\n"
         f"Message:\n{payload.get('text', '')}\n\n"
-        f"Files attached this message: {[f['filename'] for f in payload.get('files', [])] or 'none'}\n\n"
+        # Real bug, found live 2026-12-19/20: this only ever listed
+        # filenames, never the actual stored_path core/file_storage.py's
+        # save() returns (every transport -- email, Twilio, now MCP too
+        # -- writes attachments there and puts {filename, stored_path}
+        # in the payload). A turn had no reliable way to know WHERE to
+        # Read a file it was told about by name only -- confirmed live,
+        # a real file-send round-tripped with the filename visible but
+        # no path to actually open it. Surfacing stored_path directly
+        # fixes this for every channel, not just the one that happened
+        # to surface it.
+        f"Files attached this message: "
+        f"{[{'filename': f.get('filename'), 'path': f.get('stored_path')} for f in payload.get('files', [])] or 'none'} "
+        "-- 'path' (when present) is relative to this repo's own root; use your Read tool on it directly.\n\n"
         "This is a cold start -- a brand-new session with no prior context "
         "(coordinator.py never resumes a session; every spawn starts cold "
         f"by design). {cold_start_instructions}\n\n"

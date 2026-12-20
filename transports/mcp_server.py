@@ -19,11 +19,12 @@ changed across major versions (FastMCP -> MCPServer, module/function
 renames), so re-check this against whatever version is actually
 installed if this ever breaks on another node's setup.
 """
+import base64
 import time
 
 from mcp.server.mcpserver import MCPServer
 
-from core import envelope, queue_db
+from core import envelope, file_storage, queue_db
 from core.config import load_config
 from core.dispatch import handle as handle_fixed_command
 from core.logging_setup import get_logger
@@ -83,8 +84,26 @@ def ask(question: str, files: list[dict] | None = None, timeout_seconds: int = 1
     core/envelope.py) -- gracefully degrades to a plain un-enveloped
     question if the caller doesn't send one yet, so an older peer isn't
     broken by this requirement."""
+    # Real bug, found live 2026-12-19/20: this used to enqueue `files`
+    # exactly as received -- raw content_bytes_b64 sitting in the queue
+    # payload -- unlike every other transport (paul_email_transport.py,
+    # twilio_webhook.py), which calls core/file_storage.py's save() at
+    # ingest time and enqueues a {filename, stored_path} reference
+    # instead. core/coordinator.py's build_prompt() only ever tells a
+    # spawned turn the filename list, never raw base64 or a path -- so
+    # a file sent via AskPeer's own file_path arg landed in the queue
+    # correctly, but the receiving turn had no way to find its actual
+    # content anywhere. Confirmed live: a real file-send round-tripped
+    # with the filename visible but the content unreachable. Fixed by
+    # materializing to received_files/ here too, matching every other
+    # transport's own convention exactly.
     parsed = envelope.parse(question)
-    payload = {"text": parsed["message"], "files": files or []}
+    files_meta = []
+    for f in (files or []):
+        raw = base64.b64decode(f["content_bytes_b64"])
+        stored_path = file_storage.save("mcp", "peer", f["filename"], raw)
+        files_meta.append({"filename": f["filename"], "stored_path": stored_path})
+    payload = {"text": parsed["message"], "files": files_meta}
     msg_id = queue_db.enqueue("mcp", "peer", payload, guid=parsed["guid"],
                               context=parsed["context"], answers_ids=parsed["answers_ids"])
     deadline = time.time() + timeout_seconds

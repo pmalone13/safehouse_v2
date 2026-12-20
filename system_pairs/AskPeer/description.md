@@ -31,3 +31,12 @@ pretending to have asked. If `file_path` is given AND the peer is
 unreachable over MCP, the file is NOT sent via the email fallback
 either (that path has no attachment support at all) -- this raises a
 clear error rather than silently dropping the file.
+
+Optional fourth argument, `timeout_seconds` (default 180): how long to
+wait for the peer's own reply before giving up and reporting "still
+processing." A slower exchange -- most commonly a file attachment,
+since the receiving node has to actually process it -- can need more
+than the default. If this still returns "still processing (queue id
+N) -- call check_result(N)," use the separate CheckPeerResult Pair
+(same `peer`, plus that `queue_id`) to poll for the real answer rather
+than assuming the request failed.
