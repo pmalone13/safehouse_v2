@@ -214,18 +214,19 @@ class Peer:
     mcp_port: int
     email_address: str | None
     fernet_key_path: Path | None  # this peer's own key, for the email transport only
-    # Added 2026-12-26 per Paul's own distinction: a peer's email_address/
-    # fernet_key_path used to mean "capable of email in both directions"
-    # -- no way to express a peer that can only ever RECEIVE a peer email
-    # (email_transport.send_new_message() targeting them still works)
-    # but never actually ORIGINATES one. Rufus is the first such peer:
-    # he shares Paul's own pmalone13@gmail.com address, so without this,
-    # Bill's own ingest() would scan `from:pmalone13@gmail.com` for
-    # "Rufus traffic" that structurally never arrives, uselessly
-    # attempting (and failing) to decrypt every one of Paul's OWN real
-    # attachment emails as a side effect. Defaults True so Ted's
-    # existing peers.json entry (and any future one) needs no edit to
-    # keep working exactly as before.
+    # Added 2026-12-26 per Paul's own distinction (Rufus never
+    # proactively originates a peer email, since he shares Paul's own
+    # pmalone13@gmail.com address) -- NOT currently used to gate
+    # anything in email_transport.py. It originally made ingest() skip
+    # scanning this peer's address entirely, which seemed right but
+    # turned out to be wrong: a real, Fernet-decryptable REPLY from
+    # Rufus's own node (responding to something Bill sent him) got
+    # misrouted into the Paul-facing channel instead, since the gate
+    # never even looked for it. ingest()'s own query now excludes
+    # Paul's real mail by subject marker instead (see
+    # google_client.PEER_EMAIL_SUBJECT), which correctly handles a
+    # receive-only peer's legitimate replies too -- this field is kept
+    # as documentation of that distinction, not as an active gate.
     can_send: bool = True
 
 

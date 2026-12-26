@@ -93,18 +93,6 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
     for peer_name, peer in load_peers().items():
         if not peer.email_address or not peer.fernet_key_path:
             continue
-        if not peer.can_send:
-            # Added 2026-12-26 -- a receive-only peer (Rufus: shares
-            # Paul's own address, structurally never originates peer
-            # mail) has nothing to ever find here. Without this, every
-            # poll would scan `from:{peer.email_address} has:attachment`
-            # and uselessly attempt (and fail) to decrypt every one of
-            # PAUL'S OWN real attachment emails as if they were this
-            # peer's traffic -- harmless (wrong key -> safe drop, same
-            # as any other peer) but pure noise. send_new_message()
-            # (targeting this peer) is completely unaffected by this
-            # flag -- it only ever gates the inbound scan direction.
-            continue
         try:
             key = _load_key(peer.fernet_key_path)
         except OSError as exc:
@@ -117,8 +105,22 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
             log.warning("skipping peer %r this cycle -- can't read key file %s: %s",
                         peer_name, peer.fernet_key_path, exc)
             continue
+        # subject:{PEER_EMAIL_SUBJECT} added 2026-12-26, replacing an
+        # earlier peer.can_send-based "skip this peer's scan entirely"
+        # gate that turned out to be actively wrong: Rufus (can_send=False,
+        # shares Paul's own sending address) still correctly REPLIES
+        # when Bill messages him first -- confirmed live, a real
+        # Fernet-decryptable reply from Rufus's own node got misrouted
+        # into the Paul-facing channel instead, because the old gate
+        # skipped looking for it at all. Tightening the query itself
+        # (every peer email now carries this fixed subject, see
+        # google_client.PEER_EMAIL_SUBJECT's own docstring) correctly
+        # excludes Paul's own real mail from this scan WITHOUT also
+        # excluding a receive-only peer's genuine replies -- the actual
+        # goal the removed gate was trying (and failing) to serve.
         messages = google_client.list_new_messages(
-            service, query=f"from:{peer.email_address} has:attachment", max_results=10
+            service, query=f"from:{peer.email_address} has:attachment subject:{google_client.PEER_EMAIL_SUBJECT}",
+            max_results=10,
         )
 
         if peer_name not in _seeded_peers:
