@@ -28,6 +28,20 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.modify",
 ]
 
+# Added 2026-12-26 per Paul's direct instruction: peer-channel email
+# (transports/email_transport.py's _send_reply()/send_new_message(),
+# core/outbound.py's send() email fallback) always sent subject="" --
+# deliberate, since subject/body are never READ on this channel, only
+# the encrypted attachment. That left nothing for Paul to filter on
+# except sender address, which doesn't scale (a new rule per peer) and
+# breaks down entirely for a peer like Rufus who shares Paul's own
+# sending address. A fixed, meaningless-to-a-human subject on every
+# peer email lets ONE Gmail filter (subject:safehousepeer -> add label
+# "safehousepeer", remove from Inbox) catch all of it on any account,
+# regardless of sender -- the subject is never parsed by any code here,
+# this exists purely for Gmail-side filtering.
+PEER_EMAIL_SUBJECT = "safehousepeer"
+
 
 def get_client(client_secret_path: Path, token_path: Path):
     creds = None

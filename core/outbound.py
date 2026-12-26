@@ -55,7 +55,7 @@ def send(peer: Peer, tool_name: str, gmail_service=None, **kwargs) -> str:
     text = tool_name if not kwargs else f"{tool_name} {kwargs.get('name') or kwargs.get('question', '')}"
     encrypted = crypto.encrypt_text(text, key)
     google_client.send_message_with_attachment(
-        gmail_service, peer.email_address, subject="", body_text="",
+        gmail_service, peer.email_address, subject=google_client.PEER_EMAIL_SUBJECT, body_text="",
         attachment_bytes=encrypted, filename="command.bin",
     )
     return "sent via email fallback (async -- no immediate reply)"

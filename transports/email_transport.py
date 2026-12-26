@@ -93,6 +93,18 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
     for peer_name, peer in load_peers().items():
         if not peer.email_address or not peer.fernet_key_path:
             continue
+        if not peer.can_send:
+            # Added 2026-12-26 -- a receive-only peer (Rufus: shares
+            # Paul's own address, structurally never originates peer
+            # mail) has nothing to ever find here. Without this, every
+            # poll would scan `from:{peer.email_address} has:attachment`
+            # and uselessly attempt (and fail) to decrypt every one of
+            # PAUL'S OWN real attachment emails as if they were this
+            # peer's traffic -- harmless (wrong key -> safe drop, same
+            # as any other peer) but pure noise. send_new_message()
+            # (targeting this peer) is completely unaffected by this
+            # flag -- it only ever gates the inbound scan direction.
+            continue
         try:
             key = _load_key(peer.fernet_key_path)
         except OSError as exc:
@@ -274,7 +286,7 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
 def _send_reply(service, peer, key: bytes, reply_text: str) -> None:
     encrypted = crypto.encrypt_text(reply_text, key)
     google_client.send_message_with_attachment(
-        service, peer.email_address, subject="", body_text="",
+        service, peer.email_address, subject=google_client.PEER_EMAIL_SUBJECT, body_text="",
         attachment_bytes=encrypted, filename="reply.bin",
     )
 
@@ -307,7 +319,8 @@ def send_new_message(service, peer, text: str, attachments: list[tuple[str, byte
     parts = [("message.bin", crypto.encrypt_text(wire_text, key))]
     for filename, raw in attachments or []:
         parts.append((filename, crypto.encrypt_bytes(raw, key)))
-    google_client.send_message(service, peer.email_address, subject="", body_text="", attachments=parts)
+    google_client.send_message(service, peer.email_address, subject=google_client.PEER_EMAIL_SUBJECT,
+                                 body_text="", attachments=parts)
 
 
 def deliver_pending_replies(service) -> int:

@@ -214,6 +214,19 @@ class Peer:
     mcp_port: int
     email_address: str | None
     fernet_key_path: Path | None  # this peer's own key, for the email transport only
+    # Added 2026-12-26 per Paul's own distinction: a peer's email_address/
+    # fernet_key_path used to mean "capable of email in both directions"
+    # -- no way to express a peer that can only ever RECEIVE a peer email
+    # (email_transport.send_new_message() targeting them still works)
+    # but never actually ORIGINATES one. Rufus is the first such peer:
+    # he shares Paul's own pmalone13@gmail.com address, so without this,
+    # Bill's own ingest() would scan `from:pmalone13@gmail.com` for
+    # "Rufus traffic" that structurally never arrives, uselessly
+    # attempting (and failing) to decrypt every one of Paul's OWN real
+    # attachment emails as a side effect. Defaults True so Ted's
+    # existing peers.json entry (and any future one) needs no edit to
+    # keep working exactly as before.
+    can_send: bool = True
 
 
 def load_peers(path: Path = PEERS_PATH) -> dict[str, Peer]:
@@ -228,5 +241,6 @@ def load_peers(path: Path = PEERS_PATH) -> dict[str, Peer]:
             mcp_port=p.get("mcp_port", 8765),
             email_address=p.get("email_address"),
             fernet_key_path=(REPO_ROOT / p["fernet_key_path"]) if p.get("fernet_key_path") else None,
+            can_send=p.get("can_send", True),
         )
     return peers
