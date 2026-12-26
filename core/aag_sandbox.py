@@ -229,6 +229,59 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         raw = mcp_client.call_tool(peer.tailscale_ip, peer.mcp_port, "check_result", queue_id=queue_id)
         return envelope.parse(raw)["message"] if isinstance(raw, str) else raw
 
+    # Added 2026-12-26 per Paul's direct instruction -- outbound email
+    # has never actually worked from inside a node: notify() (above,
+    # this module's own _build_context, via aag_runner's notify_fn) only
+    # ever reaches the one fixed aag_notify_address with no attachment
+    # support, and ask_peer()'s own email FALLBACK (see its own comment
+    # above) only fires when MCP is down and still has no real Gmail
+    # client threaded through it. email_peer() is the first thing in
+    # this sandbox that can ALWAYS originate a fresh, attachment-
+    # carrying email on request -- a plain readable message straight to
+    # Paul, or an encrypted node-to-node one to a registered peer --
+    # rather than only as a side effect of notify() or an MCP outage.
+    # gmail_service is loaded lazily, the same "only touch Gmail when
+    # actually needed" convention aag_runner.py's own notify_fn already
+    # uses, not threaded through _build_context's own parameters.
+    def email_peer(peer_name: str, message: str, attachment_paths: list | None = None,
+                    subject: str | None = None) -> str:
+        from core.config import load_config
+        from transports import email_transport, google_client
+
+        files = []
+        for relative_path in (attachment_paths or []):
+            root = projects_dir.resolve()
+            full_path = (root / relative_path).resolve()
+            if root not in full_path.parents and full_path != root:
+                raise RuntimeError(
+                    f"email_peer: attachment path {relative_path!r} resolves outside this node's own directory tree"
+                )
+            if not full_path.is_file():
+                raise RuntimeError(f"email_peer: attachment path {relative_path!r} does not exist or is not a file")
+            files.append((full_path.name, full_path.read_bytes()))
+
+        node_config = load_config()
+        if not node_config.gmail_client_secret_path or not node_config.gmail_token_path:
+            raise RuntimeError("email_peer: this node has no Gmail credentials configured")
+        service = google_client.get_client(node_config.gmail_client_secret_path, node_config.gmail_token_path)
+
+        if peer_name.lower() == "paul":
+            if not node_config.aag_notify_address:
+                raise RuntimeError("email_peer: this node has no aag_notify_address configured to reach Paul")
+            google_client.send_message(
+                service, to=node_config.aag_notify_address,
+                subject=subject or f"Message from {node_config.node_name}",
+                body_text=message, attachments=files,
+            )
+            return f"sent plain email to paul ({node_config.aag_notify_address})"
+
+        peers = config.load_peers()
+        if peer_name not in peers:
+            raise RuntimeError(f"email_peer: no such peer {peer_name!r} (known: {sorted(peers)}, plus 'paul')")
+        peer = peers[peer_name]
+        email_transport.send_new_message(service, peer, message, attachments=files)
+        return f"sent encrypted email to peer {peer_name!r} ({peer.email_address})"
+
     return {
         "http_get": _http_get,
         "get_state": get_state,
@@ -239,6 +292,7 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "now_hour_in_timezone": _now_hour_in_timezone,
         "ask_peer": ask_peer,
         "check_peer_result": check_peer_result,
+        "email_peer": email_peer,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
         # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's

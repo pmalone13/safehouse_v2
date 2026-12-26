@@ -21,11 +21,20 @@ def main() -> None:
         return
 
     service = google_client.get_client(config.gmail_client_secret_path, config.gmail_token_path)
-    log.info("email_poll_loop starting for node '%s' (poll=%ss)", config.node_name, POLL_INTERVAL_SECONDS)
+    # Resolved ONCE here, never per-message -- a label's id never
+    # changes for the life of the account, same convention
+    # paul_email_transport.py's own main() already uses for its two
+    # labels. None if the label hasn't been created in this account yet
+    # (get_label_id() is lookup-only) -- ingest() below treats that as
+    # "archiving disabled for now," not an error.
+    processed_label_id = (google_client.get_label_id(service, config.peer_email_processed_label)
+                           if config.peer_email_processed_label else None)
+    log.info("email_poll_loop starting for node '%s' (poll=%ss, peer_email_processed_label=%r->%r)",
+              config.node_name, POLL_INTERVAL_SECONDS, config.peer_email_processed_label, processed_label_id)
 
     while True:
         try:
-            n_in = email_transport.ingest(service, config.node_name)
+            n_in = email_transport.ingest(service, config.node_name, processed_label_id=processed_label_id)
             n_out = email_transport.deliver_pending_replies(service)
             if n_in or n_out:
                 log.info("ingested %s, delivered %s", n_in, n_out)

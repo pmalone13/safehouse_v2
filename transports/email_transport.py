@@ -61,12 +61,33 @@ log = get_logger("transports.email_transport")
 _seen_ids: set[str] = set()
 _seeded_peers: set[str] = set()
 
+# Gmail's own system label id for Inbox -- stable, documented by Google,
+# never looked up via google_client.get_label_id() (that lookup is for
+# user-created labels only, e.g. "safehousepeer" below).
+_INBOX_LABEL_ID = "INBOX"
+
 
 def _load_key(path: Path) -> bytes:
     return path.read_text().strip().encode("utf-8")
 
 
-def ingest(service, node_name: str) -> int:
+def _move_to_processed(service, message_id: str, processed_label_id: str | None) -> None:
+    """Added 2026-12-26 per Paul's direct instruction: every encrypted
+    peer message ingest() ever handled just stayed sitting in Inbox
+    forever -- unlike transports/paul_email_transport.py's own
+    _move_to_processed(), nothing here ever archived a processed
+    message. Paul is adding one shared label ("safehousepeer") to every
+    node's Gmail account by hand; this removes the message from Inbox
+    and applies that label once it's actually been handled. A no-op if
+    the label hasn't been resolved (not yet created in this account, or
+    peer_email_processed_label unset) -- same "feature absent until the
+    label actually exists" posture paul_email_transport.py already uses."""
+    if processed_label_id is None:
+        return
+    google_client.move_message_label(service, message_id, _INBOX_LABEL_ID, processed_label_id)
+
+
+def ingest(service, node_name: str, processed_label_id: str | None = None) -> int:
     """Returns the number of attachments processed."""
     processed = 0
     for peer_name, peer in load_peers().items():
@@ -109,6 +130,14 @@ def ingest(service, node_name: str) -> int:
 
         for m in messages:
             detail = google_client.get_message_detail(service, m["id"])
+            # Tracks whether THIS poll actually handled something new on
+            # this message, as opposed to re-matching an already-fully-
+            # processed message that still shows up forever in the
+            # from:+has:attachment search (that query has no time bound,
+            # see the module-level incident comment above) -- without
+            # this, every already-archived message would get a wasted
+            # move_message_label() API call on every single poll, forever.
+            handled_something_new = False
             for idx, att in enumerate(detail["attachments"]):
                 # One Gmail message can carry multiple attachments
                 # (confirmed real: Ted's own cover-note email had two),
@@ -139,6 +168,7 @@ def ingest(service, node_name: str) -> int:
                 dedup_id = f"{m['id']}:{idx}"
                 if dedup_id in _seen_ids:
                     continue
+                handled_something_new = True
                 _seen_ids.add(dedup_id)
                 raw = google_client.download_attachment(service, m["id"], att["attachment_id"])
                 try:
@@ -236,6 +266,8 @@ def ingest(service, node_name: str) -> int:
                                       external_id=dedup_id)
                 else:
                     queue_db.enqueue("email", peer_name, payload, external_id=dedup_id)
+            if handled_something_new:
+                _move_to_processed(service, m["id"], processed_label_id)
     return processed
 
 
@@ -245,6 +277,37 @@ def _send_reply(service, peer, key: bytes, reply_text: str) -> None:
         service, peer.email_address, subject="", body_text="",
         attachment_bytes=encrypted, filename="reply.bin",
     )
+
+
+def send_new_message(service, peer, text: str, attachments: list[tuple[str, bytes]] | None = None) -> None:
+    """Originates a brand-new encrypted message to `peer` -- NOT a reply
+    to anything already in the queue. This is the gap Ted's RFC audit
+    flagged 2026-12-19 (see core/outbound.py's own docstring and
+    system_pairs/AskPeer/description.md): ingest()/deliver_pending_replies()
+    above only ever handle inbound mail and replies to a row already
+    sitting in the queue, so nothing let a node proactively start a
+    fresh node-to-node email exchange (a status update, a file neither
+    side asked for). Wraps `text` in the same envelope convention as
+    every other node-to-node message (fresh guid, no context/answersIds
+    -- there's nothing prior to thread this under). Each attachment
+    ships as its own Fernet-encrypted MIME part alongside the encrypted
+    text -- ingest() above already walks every attachment on a message
+    independently (proven live handling Ted's own two-attachment cover
+    note), so no receiving-side change was needed for this to round-trip.
+
+    `attachments` entries are (filename, raw_bytes) pairs -- the
+    filename travels in the clear as the Gmail MIME attachment name
+    (same convention the MCP ask_peer() file-attach path already uses),
+    the bytes underneath are gzip-then-Fernet-encrypted like everything
+    else on this channel."""
+    if not peer.email_address or not peer.fernet_key_path:
+        raise RuntimeError(f"peer {peer.name!r} has no email_address/fernet_key_path configured")
+    key = _load_key(peer.fernet_key_path)
+    wire_text, _ = envelope.build(text)
+    parts = [("message.bin", crypto.encrypt_text(wire_text, key))]
+    for filename, raw in attachments or []:
+        parts.append((filename, crypto.encrypt_bytes(raw, key)))
+    google_client.send_message(service, peer.email_address, subject="", body_text="", attachments=parts)
 
 
 def deliver_pending_replies(service) -> int:

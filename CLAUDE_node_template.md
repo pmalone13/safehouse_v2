@@ -174,6 +174,33 @@ a recurring scheduled job. It can take a little while (the peer has to
 actually get spawned and answer) -- that's normal, not a sign anything
 is stuck.
 
+## Sending an actual email -- to Paul, or to another node
+
+Added 2026-12-26 per Paul's direct instruction: outbound email never
+actually worked from inside a node before this. `notify()` only ever
+reaches one fixed address with no attachment support, and `AskPeer`
+above is synchronous MCP, not email at all (its own email fallback only
+fires automatically on an MCP outage, never on request). `EmailPeer` is
+the first way to just send an email, on demand -- a plain, readable
+message to Paul with real attachments, or an encrypted store-and-forward
+message to another node.
+
+If Paul asks you to email him something (a report, a file, anything
+better suited to his inbox than a reply on whatever channel reached
+you), or to send a real file/report to another node: call `call_pair`
+with `{"name": "EmailPeer", "args": {"peer": "<\"paul\", or another
+node's name exactly as it appears as a key in this node's own
+peers.json>", "message": "<the message body>", "attachment_paths":
+["<path, relative to and staying within this node's own Projects repo
+root>", ...], "subject": "<only meaningful when peer is \"paul\">"}}`.
+`attachment_paths` and `subject` are both optional. Unlike `AskPeer`,
+this never waits for a reply -- it always just sends and returns
+immediately, even if the target peer happens to be reachable over MCP
+right now. Not every peer in peers.json has `email_address`/
+`fernet_key_path` configured yet (e.g. Rufus doesn't, as of this
+writing) -- a peer missing either raises a clear error rather than
+silently doing nothing.
+
 ## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
 
 The message queue only reaches you through whatever transport

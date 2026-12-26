@@ -173,6 +173,33 @@ def send_message_with_attachment(service, to: str, subject: str, body_text: str,
     return sent["id"]
 
 
+def send_message(service, to: str, subject: str, body_text: str,
+                  attachments: list[tuple[str, bytes]] | None = None) -> str:
+    """Originates a brand-new message -- no thread_id, not a reply
+    (send_reply() below is the threaded counterpart for that case).
+    Added for core/aag_sandbox.py's email_peer() Pair, the first thing
+    in this codebase that needed to both start a fresh conversation AND
+    carry zero or more real attachments in one send -- send_reply() has
+    no attachment support at all, and send_message_with_attachment()
+    above is locked to exactly one. `attachments` entries are
+    (filename, raw_bytes) pairs; filename travels in the clear as the
+    MIME part name, same convention send_message_with_attachment()
+    already uses for its own single attachment."""
+    attachments = attachments or []
+    msg = MIMEMultipart() if attachments else MIMEText(body_text)
+    if attachments:
+        msg.attach(MIMEText(body_text))
+    msg["to"] = to
+    msg["subject"] = subject
+    for filename, data in attachments:
+        part = MIMEApplication(data, Name=filename)
+        part["Content-Disposition"] = f'attachment; filename="{filename}"'
+        msg.attach(part)
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+    sent = service.users().messages().send(userId="me", body={"raw": raw}).execute()
+    return sent["id"]
+
+
 def send_reply(service, to: str, thread_id: str, in_reply_to_header: str,
                subject: str, body_text: str) -> str:
     """A plain, unencrypted threaded reply -- used for the Paul-facing

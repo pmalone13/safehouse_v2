@@ -48,6 +48,7 @@ class NodeConfig:
     legacy_queue_db_path: Path | None
     legacy_project_dir: Path | None
     email_routing_mode_path: Path
+    peer_email_processed_label: str | None
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -188,6 +189,21 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
             Path(raw["email_routing_mode_path"]) if raw.get("email_routing_mode_path")
             else REPO_ROOT / ".email_routing_mode"
         ),
+        # Added 2026-12-26 for transports/email_transport.py's own
+        # post-ingest archiving -- the node-to-node peer channel never
+        # removed a processed message from Inbox or marked it any way,
+        # unlike paul_email_transport.py's own _move_to_processed(), so
+        # every encrypted peer .bin email just piled up in Inbox forever.
+        # Defaults to the literal "safehousepeer" (NOT None/off like
+        # paul_email_processed_label above) per Paul's own plan: one
+        # shared label name, created by hand in every node's Gmail
+        # account, needing no per-node node_config.json edit to turn on.
+        # google_client.get_label_id() is lookup-only (never creates a
+        # label), so a node whose account doesn't have this label yet
+        # just no-ops until Paul creates it there too -- same "feature
+        # absent until the label actually exists" posture already used
+        # for paul_email_source_label/paul_email_processed_label.
+        peer_email_processed_label=raw.get("peer_email_processed_label", "safehousepeer"),
     )
 
 
