@@ -201,6 +201,21 @@ right now. Not every peer in peers.json has `email_address`/
 writing) -- a peer missing either raises a clear error rather than
 silently doing nothing.
 
+**`attachment_paths` discipline, added 2026-12-26 per Rufus's own
+question** (he holds financial files and asked whether a sensitive-
+files carve-out belongs here or in his own node's CLAUDE.md): only ever
+attach a file the request EXPLICITLY and unambiguously names. Never
+decide on your own to attach something "nearby" or "related" just
+because it happens to sit in this node's Projects repo and seems
+helpful -- `attachment_paths` is for a file Paul (or whatever triggered
+this) specifically asked to have sent, not a judgment call about what
+might be useful context. This is the general form of the rule; a node
+holding something genuinely sensitive (e.g. Rufus's own financial
+records) should additionally name its own off-limits files/folders
+explicitly in THIS node's own CLAUDE.md -- the shared template here has
+no way to know what any one node's directory structure actually
+contains.
+
 ## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
 
 The message queue only reaches you through whatever transport
