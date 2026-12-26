@@ -57,9 +57,36 @@ def _win_process_table() -> dict[int, tuple[int, str]]:
     return table
 
 
+# Found live on Rufus's node, 2026-12-26 (Claude Code installed via
+# npm there, unlike Bill's own winget install): a .cmd/.ps1 wrapper is
+# never anyone's own Win32_Process ExecutablePath -- Windows runs it
+# via cmd.exe/powershell.exe, which then launches the npm package's own
+# bundled claude.exe, so an exact-path match against the wrapper's path
+# can never succeed on that kind of install. Confirmed this doesn't
+# affect Bill's own node at all (resolves to a real .exe via winget,
+# exact-path matching already works there, unchanged below).
+_WRAPPER_EXTENSIONS = {".cmd", ".ps1", ".bat"}
+
+
+def _is_match(exe_path: str, target_norm: str, target_is_wrapper: bool) -> bool:
+    if not exe_path:
+        return False
+    exe_norm = os.path.normcase(os.path.abspath(exe_path))
+    if exe_norm == target_norm:
+        return True
+    # Fallback ONLY when the resolved target itself is a wrapper script
+    # -- matches the real compiled binary the wrapper ultimately
+    # launches, by name rather than by exact path (the exact install
+    # location inside node_modules isn't known ahead of time). Never
+    # applies on a winget/native .exe install, so it can't accidentally
+    # match an unrelated process there.
+    return target_is_wrapper and os.path.basename(exe_norm) == "claude.exe"
+
+
 def _find_own_claude_pid_windows(target_path: str) -> int:
     table = _win_process_table()
     target_norm = os.path.normcase(os.path.abspath(target_path))
+    target_is_wrapper = os.path.splitext(target_norm)[1] in _WRAPPER_EXTENSIONS
     cur = os.getpid()
     seen: set[int] = set()
     for _ in range(64):
@@ -67,7 +94,7 @@ def _find_own_claude_pid_windows(target_path: str) -> int:
             break
         seen.add(cur)
         ppid, exe_path = table[cur]
-        if exe_path and os.path.normcase(os.path.abspath(exe_path)) == target_norm:
+        if _is_match(exe_path, target_norm, target_is_wrapper):
             return cur
         if ppid == 0 or ppid == cur:
             break
