@@ -23,6 +23,10 @@
   "twilio_allowed_sender_digits": "12026181308",
   "legacy_queue_db_path": "/home/ubuntu/safehouse/queue.db",
   "legacy_project_dir": "/home/ubuntu/safehouse",
+  "drive_access": "read_write",
+  "drive_client_secret_path": ".drive_client_secret.json",
+  "drive_token_path": ".drive_token.json",
+  "drive_account": "pmalone13@gmail.com",
   "aag_authorized_approvers": [
     "pmalone13@gmail.com"
   ],

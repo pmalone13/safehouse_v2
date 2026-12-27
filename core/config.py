@@ -18,6 +18,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "node_config.json"
 PEERS_PATH = REPO_ROOT / "peers.json"
 
+# Google Drive access, added 2026-12-27 per the design proposal filed at
+# projects/safehouseV2Design/drive_access_proposal.md (origin: queue id
+# 1603, Ted relaying Paul's ask). Deliberately its own three-valued
+# field rather than a boolean entry in core/capabilities.py's
+# CAPABILITIES set -- same reasoning already applied to gmail_account/
+# gmail_client_secret_path/gmail_token_path sitting outside that set:
+# this needs its own credential-path fields alongside the access level,
+# and folding a three-valued feature into a strictly-boolean set would
+# split its real state across two places with no single source of
+# truth. "none" (absent/default) = zero behavior change, matching every
+# other "feature absent until configured" field in this file.
+DRIVE_ACCESS_LEVELS = {"none", "read", "read_write"}
+
 
 @dataclass
 class NodeConfig:
@@ -49,6 +62,10 @@ class NodeConfig:
     legacy_project_dir: Path | None
     email_routing_mode_path: Path
     peer_email_processed_label: str | None
+    drive_access: str
+    drive_client_secret_path: Path | None
+    drive_token_path: Path | None
+    drive_account: str | None
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -59,6 +76,12 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
             f"real settings before running anything."
         )
     raw = json.loads(path.read_text(encoding="utf-8"))
+    _drive_access = raw.get("drive_access", "none") or "none"
+    if _drive_access not in DRIVE_ACCESS_LEVELS:
+        raise ValueError(
+            f"node_config.json drive_access={raw.get('drive_access')!r} is not one of "
+            f"{sorted(DRIVE_ACCESS_LEVELS)}"
+        )
     return NodeConfig(
         node_name=raw["node_name"],
         projects_dir=(REPO_ROOT / raw["projects_dir"]).resolve(),
@@ -204,6 +227,28 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
         # absent until the label actually exists" posture already used
         # for paul_email_source_label/paul_email_processed_label.
         peer_email_processed_label=raw.get("peer_email_processed_label", "safehousepeer"),
+        # Google Drive, added 2026-12-27 -- see DRIVE_ACCESS_LEVELS above
+        # for the full reasoning. Validated here, at load time, rather
+        # than left to fail confusingly deep inside transports/
+        # drive_client.py the first time something reads this field --
+        # a typo'd value (e.g. "readwrite" instead of "read_write") must
+        # surface immediately as a config error, not as a silently
+        # downgraded "none". drive_client_secret_path/drive_token_path
+        # follow the exact same optional, repo-relative "feature absent
+        # until configured" pattern as gmail_client_secret_path/
+        # gmail_token_path right above. drive_account is Paul's own
+        # account being accessed (e.g. "pmalone13@gmail.com"), NOT this
+        # node's own Gmail identity -- logging/documentation only, never
+        # read by drive_client.py itself, same role gmail_account plays
+        # relative to the OAuth files that actually drive authentication.
+        drive_access=_drive_access,
+        drive_client_secret_path=(
+            REPO_ROOT / raw["drive_client_secret_path"]
+        ) if raw.get("drive_client_secret_path") else None,
+        drive_token_path=(
+            REPO_ROOT / raw["drive_token_path"]
+        ) if raw.get("drive_token_path") else None,
+        drive_account=raw.get("drive_account"),
     )
 
 

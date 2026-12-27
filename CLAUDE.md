@@ -1277,3 +1277,85 @@ system being phased out wasn't the point of Paul's ask.)
 **Not yet verified against a real audio file** as of writing this --
 see the next session log entry below for whether that's since been
 done.
+
+## GOOGLE DRIVE ACCESS, GENERALIZED FROM TED'S NODE (added 2026-12-27)
+
+Per a design proposal relayed by Ted (queue id 1603, Paul's ask) and
+reviewed/agreed by Bill' (`projects/safehouseV2Design/drive_access_proposal.md`
+in Bill's own Projects repo): generalizes a read-only Drive client Ted
+had already built and proven on their own node (real live download of
+a 61MB file from `pmalone13@gmail.com`) into this shared repo, with
+real write support added at the same time, not just ported as-is.
+
+**`core/config.py`** gained `drive_access` (`"none"` (default) /
+`"read"` / `"read_write"`), `drive_client_secret_path`,
+`drive_token_path`, `drive_account` -- same optional, repo-relative
+"feature absent until configured" pattern as the existing
+`gmail_client_secret_path`/`gmail_token_path` pair. Validated at load
+time (`DRIVE_ACCESS_LEVELS`): an unrecognized value raises `ValueError`
+immediately rather than silently downgrading to "none" deep inside
+`transports/drive_client.py` later.
+
+**Open question from the proposal, decided**: own config field, not a
+7th entry in `core/capabilities.py`'s `CAPABILITIES` set. That set is
+strictly boolean present/absent; `drive_access` is inherently
+three-valued and needs its own credential-path fields -- structurally
+identical to why `gmail_account` already sits outside `CAPABILITIES`
+rather than being folded in as a boolean `"gmail"` capability. Folding
+Drive in anyway would split one feature's real state across two places
+with no single source of truth. `capabilities.py` itself needed zero
+changes.
+
+**`transports/drive_client.py`** (new) -- same shape as
+`transports/google_client.py` but deliberately NOT importing it or
+sharing its `get_client()`: a scope/credential mixup between Gmail and
+Drive APIs is exactly the `invalid_scope` bug class already hit once
+on the Gmail side (see GMAIL LABEL HANDOFF above) when a scope widened
+out from under an existing token. `get_client()` omits the `scopes`
+kwarg on an existing token file for the identical reason
+`google_client.get_client()` does.
+
+- **Read** (always available once credentials are configured, no gate):
+  `find_file_by_name()`, `list_files_in_folder()`, `download_file()`.
+- **Write** (`upload_file()`/`update_file_content()`/`delete_file()`):
+  each takes `drive_access` as a required argument and calls a private
+  `_require_write()` check AT THE POINT OF THE CALL, raising
+  `PermissionError` if it isn't exactly `"read_write"` -- never checked
+  only once at config load. Same discipline `scripts/aag_cli.py`'s
+  `publish()` already uses for its own capability checks: a granted
+  Google OAuth scope is not, by itself, the authorization boundary --
+  the live token here is commonly issued under the full
+  `.../auth/drive` scope (Drive has no finer-grained "modify but don't
+  delete" scope worth the extra consent friction), so the real
+  read/read_write line is enforced in this module's own code.
+- **Binary safety, the landmine the proposal flagged explicitly**:
+  every function moves bytes only (`MediaIoBaseDownload`/
+  `MediaInMemoryUpload`), never decodes/encodes content internally --
+  fixing a real, already-confirmed bug in the legacy archive's own
+  `drive_sync.py`, which read every file as UTF-8 text and silently
+  corrupted a real `.docx` and, separately, a real SSN/passport-scan
+  image. A caller that needs text decides that for itself.
+
+**Scope, deliberately narrow, matching the proposal exactly**: nothing
+in this landing sets `drive_access` on Bill's or Rufus's own
+`node_config.json` -- both simply never set the field, so nothing
+changes for either node. Ted is the only node expected to configure
+this for real, Paul's own instruction, not a technical limitation.
+`node_config.example.json` documents the three new fields with
+Ted-style example values (`drive_access: "read_write"`,
+`drive_account: "pmalone13@gmail.com"`) for whoever sets Ted's real
+`node_config.json` up to point at.
+
+**Not yet built**: no `system_pairs/` entry or `core/aag_sandbox.py`
+context function exposes any of this to a live conversational turn or
+a certified AAG entry yet -- the proposal's own ask was scoped to the
+transport + config layer only ("generalize this into safehouse_v2's
+own shared schema"), not a sandbox-callable primitive. A future ask to
+let a turn/Pair actually read or write a Drive file would build on top
+of this module exactly the way `email_peer()` builds on
+`transports/google_client.py`/`email_transport.py` today, not inside
+this module itself. Also not yet tested against a real live Drive
+token from this repo -- only `core/config.py`'s loading/validation and
+`transports/drive_client.py`'s write-gate logic have been exercised,
+both with synthetic/unit-style checks, no real OAuth credentials
+configured anywhere in this repo as of writing this.
