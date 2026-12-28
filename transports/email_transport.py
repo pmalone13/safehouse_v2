@@ -12,6 +12,7 @@ ask() tool does:
   2. deliver: find this node's own completed queue rows that arrived
      via 'email' and haven't been replied to yet, and send the reply.
 """
+import re
 from pathlib import Path
 
 from core import envelope, file_storage, queue_db, voice_transcribe
@@ -22,6 +23,50 @@ from core.logging_setup import get_logger
 from transports import crypto, google_client
 
 log = get_logger("transports.email_transport")
+
+# Real, costly incident, 2026-12-27/28: a stay-alive turn handling a
+# queued peer message is structurally required to produce a non-empty
+# reply (core/queue_db.py's mark_done() raises otherwise -- deliberate,
+# for audit reasons unrelated to this). That's fine for a real message,
+# but a reply as thin as "Got it, no reply needed" is STILL a reply --
+# and the receiving peer's own node treats ANY inbound message as
+# something to acknowledge, so it replies with its own bare "Ack.",
+# which this node then (before this fix) dutifully enqueued and
+# answered again, forever. Ran from queue id ~1609 through 1719+ over
+# ~36 hours (accelerating toward the end, one exchange every ~2 min)
+# before being caught and killed here. Flagged to Paul at qid 1612,
+# unresolved for days since no single turn's reply phrasing could fix
+# a loop that's actually a property of the transport, not of what any
+# one turn says.
+#
+# Fix: recognize a bare acknowledgment-and-nothing-else deterministically,
+# in the transport, BEFORE it ever reaches the queue/a spawned turn --
+# same "never enqueue this, handle it inline" treatment already given to
+# fixed commands below, except the correct action here is to send
+# NOTHING back. Silence can't be Acked.
+#
+# Split on sentence-ending punctuation and require EVERY resulting
+# clause to be one of a small set of pure-acknowledgment phrases, rather
+# than one fixed regex over the whole string -- a real reply observed
+# in this exact incident ("Got it. No reply needed to this one.") is
+# two clauses, both content-free; a message that merely OPENS with
+# "Ack" but goes on to ask a real question, or a longer closing message
+# that still states real content (e.g. "Acknowledged -- consensus
+# noted, nothing further needed from this side either"), has a clause
+# that fails this match and is correctly left to enqueue normally.
+_ACK_CLAUSE_RE = re.compile(
+    r"^("
+    r"ack|ack received|acknowledged|confirmed|understood|noted|got it"
+    r"|closed out( on (this|my) end( too)?)?"
+    r"|no (further )?reply (is )?needed( to this one)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_bare_ack(text: str) -> bool:
+    clauses = [c.strip() for c in re.split(r"[.\n!]+", text) if c.strip()]
+    return bool(clauses) and all(_ACK_CLAUSE_RE.match(c) for c in clauses)
 
 # Real, costly incident, 2026-12-11/12, TWO layers deep:
 #
@@ -246,6 +291,14 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
                         # overhead with nothing to track.
                         reply = handle_fixed_command(command, arg, node_name)
                         _send_reply(service, peer, key, reply)
+                        continue
+                    if _is_bare_ack(message_text):
+                        # See module-level incident comment above --
+                        # break the Ack/Ack loop by sending nothing back
+                        # at all, never enqueuing this for a turn to
+                        # (mandatorily) reply to.
+                        log.info("peer %r: dropping bare acknowledgment %r -- no reply sent "
+                                  "(breaking an Ack/Ack loop)", peer_name, message_text)
                         continue
                     payload = {"peer": peer_name, "text": message_text, "files": []}
                 else:
