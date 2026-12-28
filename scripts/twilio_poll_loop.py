@@ -34,7 +34,17 @@ def deliver_pending_replies(config) -> int:
         try:
             twilio_client.send_sms(config, row["source"], reply_text)
         except twilio_client.TwilioError as exc:
-            log.error("failed to deliver SMS reply for message id=%s: %s", row["id"], exc)
+            if exc.retryable:
+                log.error("failed to deliver SMS reply for message id=%s (will retry): %s", row["id"], exc)
+                continue
+            # A non-retryable rejection (bad number, bad auth, etc.) will
+            # fail identically every single poll forever if left alone --
+            # same shape of bug the 21617 body-too-large case already hit.
+            # Give up and mark it delivered so it stops being resent; the
+            # original undelivered reply is still visible in queue history.
+            log.error("permanent Twilio failure delivering SMS reply for message id=%s -- giving up: %s",
+                       row["id"], exc)
+            queue_db.mark_replied(row["id"])
             continue
         queue_db.mark_replied(row["id"])
         if row["tag"]:
