@@ -131,6 +131,7 @@ configured — see `docs/ARCHITECTURE.md` §3):
 | `delete(name, folder=None)` | permanent delete — requires `drive_access: "read_write"` |
 | `list_files(folder=None, query=None)` | name/mimeType per file in a folder this node's account owns, optional name/content search |
 | `list_shared_with_me(query=None)` | same, but for files someone *else* has shared directly with this node's account — not necessarily filed under any folder the account owns |
+| `list_shared_folder(folder, query=None)` | lists the contents of a *shared* folder by name — a folder someone else shared with this account, which `list_files(folder=...)` cannot resolve since that only looks at folders this account owns |
 | `read_file(name, folder=None)` | UTF-8 text only — raises rather than silently corrupting a binary/non-UTF-8 file |
 
 System-Pair internals (what powers `QueueClaimNext`/`ShpidLog`/etc. —

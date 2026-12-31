@@ -110,6 +110,26 @@ def find_folder_by_name(service, name: str, parent_id: str | None = None) -> dic
     return files[0] if files else None
 
 
+def find_shared_folder_by_name(service, name: str) -> dict | None:
+    """Lookup-only, scoped to a folder someone else has shared DIRECTLY
+    with this account (Drive's own `sharedWithMe` boolean) -- the
+    counterpart to find_folder_by_name() above, which only ever
+    searches a folder THIS account owns (root, or a given parent_id's
+    own children). A shared folder isn't necessarily filed anywhere
+    under this account's own My Drive hierarchy at all, so there's no
+    parent_id to scope under here -- same reasoning already stated on
+    list_shared_with_me()'s own docstring. Filters on mimeType, same as
+    find_folder_by_name, so a plain shared file can never be mistaken
+    for a shared folder of the same name."""
+    query = (
+        f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' "
+        "and trashed = false and sharedWithMe = true"
+    )
+    resp = service.files().list(q=query, fields="files(id, name)").execute()
+    files = resp.get("files", [])
+    return files[0] if files else None
+
+
 def find_or_create_folder(service, drive_access: str, name: str, parent_id: str | None = None) -> str:
     """Returns the folder's id, creating it (under parent_id, or Drive
     root if None) if it doesn't already exist -- same precedented

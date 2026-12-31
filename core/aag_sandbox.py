@@ -403,6 +403,38 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         files = drive_client.list_shared_with_me(service, query=query)
         return [{"name": f["name"], "mimeType": f["mimeType"]} for f in files]
 
+    # Added 2026-12-31 per Paul's direct ask (architect session, later
+    # the same day as list_shared_with_me above) -- that function finds
+    # top-level shared items, but a Pair asked to work through the
+    # CONTENTS of a particular shared folder had no way to get there:
+    # list_files(folder=...) resolves the folder via
+    # find_folder_by_name(), which only ever searches folders THIS
+    # account owns (root, or a given parent_id's own children) -- a
+    # folder someone else shared is invisible to it, same gap
+    # list_shared_with_me() closed for individual shared files. Once
+    # the shared folder's own id is resolved (via the new
+    # find_shared_folder_by_name()), listing its contents is the exact
+    # same list_files_in_folder() call list_files() already makes --
+    # Drive's API doesn't care who owns a folder when listing its
+    # children, only whether this account can read it.
+    def list_shared_folder(folder: str, query: str | None = None) -> list[dict]:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("list_shared_folder: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        found_folder = drive_client.find_shared_folder_by_name(service, folder)
+        if not found_folder:
+            raise RuntimeError(
+                f"list_shared_folder: no folder named {folder!r} found among items shared with this account"
+            )
+
+        files = drive_client.list_files_in_folder(service, found_folder["id"], query=query)
+        return [{"name": f["name"], "mimeType": f["mimeType"]} for f in files]
+
     def read_file(name: str, folder: str | None = None) -> str:
         from core.config import load_config
         from transports import drive_client
@@ -452,6 +484,7 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "delete": delete,
         "list_files": list_files,
         "list_shared_with_me": list_shared_with_me,
+        "list_shared_folder": list_shared_folder,
         "read_file": read_file,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
