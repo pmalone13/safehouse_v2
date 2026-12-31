@@ -110,7 +110,12 @@ file, `query` optionally narrows by name/content match) and
 `read_file(name, folder=None)` (UTF-8 text only -- raises on a binary/
 non-UTF-8 file rather than degrading it) round out read access -- added
 2026-12-31, available with no `drive_access` gate since both are
-read-only), then run:
+read-only). `list_shared_with_me(query=None)` (name/mimeType per file,
+same optional name/content narrowing as `list_files`) lists files
+someone else has shared with this Drive account directly -- distinct
+from `list_files`, which only ever sees folders this account owns
+itself; also no `drive_access` gate, same read-only reasoning), then
+run:
 
     <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
       --description-file <path> --code-file <path> \

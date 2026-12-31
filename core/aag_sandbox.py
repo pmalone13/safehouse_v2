@@ -380,6 +380,29 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         # dead surface an entry's code could never use.
         return [{"name": f["name"], "mimeType": f["mimeType"]} for f in files]
 
+    # Added 2026-12-31 per Paul's direct ask (architect session, same day
+    # as list_files/read_file above) -- "Shared with me" is a real,
+    # already-available Drive feature (Google's own `sharedWithMe` query
+    # boolean) with no sandbox primitive exposing it yet: list_files()
+    # only ever lists a folder this node's own Drive account owns, so a
+    # file someone else shared directly (never filed into a folder this
+    # account controls) was invisible to any Pair. Wired the same way as
+    # list_files -- no drive_access gate (read-only, same reasoning as
+    # every other non-mutating drive_client.py call), name/mimeType only
+    # in the return shape (no other primitive here consumes a raw Drive
+    # file id).
+    def list_shared_with_me(query: str | None = None) -> list[dict]:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("list_shared_with_me: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        files = drive_client.list_shared_with_me(service, query=query)
+        return [{"name": f["name"], "mimeType": f["mimeType"]} for f in files]
+
     def read_file(name: str, folder: str | None = None) -> str:
         from core.config import load_config
         from transports import drive_client
@@ -428,6 +451,7 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "save": save,
         "delete": delete,
         "list_files": list_files,
+        "list_shared_with_me": list_shared_with_me,
         "read_file": read_file,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see

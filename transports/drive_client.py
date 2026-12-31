@@ -168,6 +168,35 @@ def list_files_in_folder(service, parent_id: str, query: str | None = None) -> l
             return files
 
 
+def list_shared_with_me(service, query: str | None = None) -> list[dict]:
+    """Returns every non-trashed file the signed-in user can see via a
+    Drive SHARE from someone else -- Google's own `sharedWithMe` query
+    boolean (confirmed against Drive API's current search-query docs),
+    not a folder-scoped listing the way list_files_in_folder() is. A
+    shared item isn't necessarily filed anywhere under the signed-in
+    user's own My Drive hierarchy -- it can sit directly in "Shared with
+    me" with no parent folder this user owns at all -- so there's no
+    single parent_id to scope under here, unlike list_files_in_folder().
+    `query`, when given, ANDs the identical name-or-content search
+    clause list_files_in_folder() already uses, same escaping rule."""
+    q = "sharedWithMe = true and trashed = false"
+    if query:
+        escaped = query.replace("\\", "\\\\").replace("'", "\\'")
+        q += f" and (name contains '{escaped}' or fullText contains '{escaped}')"
+    files = []
+    page_token = None
+    while True:
+        resp = service.files().list(
+            q=q,
+            fields="nextPageToken, files(id, name, mimeType)",
+            pageSize=100, pageToken=page_token,
+        ).execute()
+        files.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return files
+
+
 def download_file(service, file_id: str) -> bytes:
     """Binary-safe download -- raw bytes out, no decode. Works for a
     real Drive-native binary file; a Google Docs/Sheets/Slides file has
