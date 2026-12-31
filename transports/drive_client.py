@@ -132,14 +132,33 @@ def find_or_create_folder(service, drive_access: str, name: str, parent_id: str 
     return folder["id"]
 
 
-def list_files_in_folder(service, parent_id: str) -> list[dict]:
+def list_files_in_folder(service, parent_id: str, query: str | None = None) -> list[dict]:
     """Returns every non-trashed file directly inside one folder as
-    {id, name, mimeType} dicts -- not recursive."""
+    {id, name, mimeType} dicts -- not recursive. `parent_id` accepts the
+    literal string "root" as a standing Drive API alias for the signed-in
+    user's My Drive root -- confirmed against Google's current docs, same
+    fact find_folder_by_name already relies on for its own no-parent_id
+    case -- so listing Drive root needs no separate code path here.
+
+    `query` (added 2026-12-31 for the Drive-read Pairs round, origin
+    queue id 1737 relaying Paul's ask), when given, ANDs a name/content
+    search clause into the same folder-scoped query: `name contains`
+    matches a substring of the filename, `fullText contains` additionally
+    matches indexed document content (Google Docs/Sheets/Slides) and some
+    file metadata -- combined with `or` so this is a genuine name-or-
+    content search, not filename-only. Escaping backslash first, then
+    quote, per Drive's query-string grammar (confirmed against Google's
+    current search-query docs) -- escaping quote first would double-
+    escape a literal backslash in the input."""
+    q = f"'{parent_id}' in parents and trashed = false"
+    if query:
+        escaped = query.replace("\\", "\\\\").replace("'", "\\'")
+        q += f" and (name contains '{escaped}' or fullText contains '{escaped}')"
     files = []
     page_token = None
     while True:
         resp = service.files().list(
-            q=f"'{parent_id}' in parents and trashed = false",
+            q=q,
             fields="nextPageToken, files(id, name, mimeType)",
             pageSize=100, pageToken=page_token,
         ).execute()

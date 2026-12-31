@@ -348,6 +348,72 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         drive_client.delete_file(service, node_config.drive_access, existing["id"])
         return f"deleted {name!r} from Drive" + (f" in folder {folder!r}" if folder else "")
 
+    # Added 2026-12-31 per the design filed at projects/safehouseV2Design/
+    # drive_read_pairs_proposal.md (origin: queue id 1737, Ted relaying
+    # Paul's ask) -- the read-side counterpart to save()/delete() above.
+    # No drive_access gate on either function, matching every other
+    # read-only call in drive_client.py (only the three mutating calls
+    # check _require_write) -- a node with no Drive credentials
+    # configured at all already fails closed via the client-secret/
+    # token-path check below, with no separate access-level check needed.
+    def list_files(folder: str | None = None, query: str | None = None) -> list[dict]:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("list_files: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        if folder:
+            found_folder = drive_client.find_folder_by_name(service, folder)
+            if not found_folder:
+                raise RuntimeError(f"list_files: no such folder {folder!r} on Drive")
+            parent_id = found_folder["id"]
+        else:
+            parent_id = "root"  # Drive API alias for My Drive root -- see list_files_in_folder's own docstring
+
+        files = drive_client.list_files_in_folder(service, parent_id, query=query)
+        # name/mimeType only, never the raw Drive file id -- no other
+        # sandbox primitive consumes one (save/delete/read_file all
+        # resolve id-by-name internally), so exposing it would just be
+        # dead surface an entry's code could never use.
+        return [{"name": f["name"], "mimeType": f["mimeType"]} for f in files]
+
+    def read_file(name: str, folder: str | None = None) -> str:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("read_file: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        parent_id = None
+        if folder:
+            found_folder = drive_client.find_folder_by_name(service, folder)
+            if not found_folder:
+                raise RuntimeError(f"read_file: no such folder {folder!r} on Drive")
+            parent_id = found_folder["id"]
+
+        existing = drive_client.find_file_by_name(service, name, parent_id=parent_id)
+        if not existing:
+            raise RuntimeError(f"read_file: no file named {name!r} found on Drive" + (f" in folder {folder!r}" if folder else ""))
+        data = drive_client.download_file(service, existing["id"])
+        # Raises on a decode failure rather than silently degrading
+        # (unlike _http_get's own errors="replace") -- a Drive file's
+        # content being silently corrupted on read is exactly the
+        # failure class drive_client.py's own module docstring dedicates
+        # a whole section to avoiding (the legacy drive_sync.py
+        # UTF-8-everything corruption bug). Confirmed with Paul.
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(
+                f"read_file: {name!r} is not valid UTF-8 text (binary or non-UTF-8 file) -- "
+                f"AAG entries only handle text, same convention save()/delete() already use"
+            ) from exc
+
     return {
         "http_get": _http_get,
         "get_state": get_state,
@@ -361,6 +427,8 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "email_peer": email_peer,
         "save": save,
         "delete": delete,
+        "list_files": list_files,
+        "read_file": read_file,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
         # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's

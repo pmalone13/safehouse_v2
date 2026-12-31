@@ -105,7 +105,12 @@ content, folder=None)` (create-or-overwrite a text file on Drive,
 auto-creating `folder` if it doesn't exist) and `delete(name,
 folder=None)` are also available -- added 2026-12-30, no tagging
 concept exists, matching the legacy pre-safehouse_v2 repo's own Drive
-sync code), then run:
+sync code. `list_files(folder=None, query=None)` (name/mimeType per
+file, `query` optionally narrows by name/content match) and
+`read_file(name, folder=None)` (UTF-8 text only -- raises on a binary/
+non-UTF-8 file rather than degrading it) round out read access -- added
+2026-12-31, available with no `drive_access` gate since both are
+read-only), then run:
 
     <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
       --description-file <path> --code-file <path> \
