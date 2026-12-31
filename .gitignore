@@ -8,6 +8,7 @@
 !.gitignore
 !requirements.txt
 !*.example.json
+!LICENSE
 !*/
 
 # venv, caches -- never tracked regardless of the *.py allow-rule above
