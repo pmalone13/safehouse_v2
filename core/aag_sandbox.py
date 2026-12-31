@@ -282,6 +282,72 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         email_transport.send_new_message(service, peer, message, attachments=files)
         return f"sent encrypted email to peer {peer_name!r} ({peer.email_address})"
 
+    # Added 2026-12-30 per the design filed at projects/safehouseV2Design/
+    # drive_write_pairs_proposal.md (origin: queue id 1727, Ted relaying
+    # Paul's ask) -- the two sandbox context functions that ask, `save`
+    # and `delete`, wrapping transports/drive_client.py the same lazy-
+    # import/closure pattern as email_peer above. Scoped down from the
+    # proposal's original four-function draft: Paul confirmed (2026-12-30
+    # architect session) only create/overwrite + delete are wanted, no
+    # tag/removeTag -- the legacy pre-safehouse_v2 'safehouse' repo's own
+    # drive_sync.py/google_client.py never had any tagging concept
+    # either, only find_or_create_folder(), confirmed by direct read of
+    # that code this same session. content is always text (str), encoded
+    # UTF-8 here -- drive_client.py's own binary-safety discipline is for
+    # its internal callers moving raw bytes; an AAG entry's code has no
+    # way to produce raw bytes in the first place (no file-read
+    # primitive in this sandbox), so this is the right layer for the
+    # UTF-8 assumption, not a regression of that discipline.
+    def save(name: str, content: str, folder: str | None = None) -> str:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("save: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        parent_id = None
+        if folder:
+            parent_id = drive_client.find_or_create_folder(service, node_config.drive_access, folder)
+
+        existing = drive_client.find_file_by_name(service, name, parent_id=parent_id)
+        data = content.encode("utf-8")
+        if existing:
+            result = drive_client.update_file_content(
+                service, node_config.drive_access, existing["id"], data, mime_type="text/plain",
+            )
+            return f"overwrote {name!r} on Drive (id={result['id']})" + (f" in folder {folder!r}" if folder else "")
+        result = drive_client.upload_file(
+            service, node_config.drive_access, name, data, mime_type="text/plain", parent_id=parent_id,
+        )
+        return f"created {name!r} on Drive (id={result['id']})" + (f" in folder {folder!r}" if folder else "")
+
+    def delete(name: str, folder: str | None = None) -> str:
+        from core.config import load_config
+        from transports import drive_client
+
+        node_config = load_config()
+        if not node_config.drive_client_secret_path or not node_config.drive_token_path:
+            raise RuntimeError("delete: this node has no Drive credentials configured")
+        service = drive_client.get_client(node_config.drive_client_secret_path, node_config.drive_token_path)
+
+        parent_id = None
+        if folder:
+            # Lookup-only -- auto-creating a folder just to then fail to
+            # find anything to delete inside it would be a pointless
+            # mutation, unlike save()'s own auto-create.
+            found_folder = drive_client.find_folder_by_name(service, folder)
+            if not found_folder:
+                raise RuntimeError(f"delete: no such folder {folder!r} on Drive")
+            parent_id = found_folder["id"]
+
+        existing = drive_client.find_file_by_name(service, name, parent_id=parent_id)
+        if not existing:
+            raise RuntimeError(f"delete: no file named {name!r} found on Drive" + (f" in folder {folder!r}" if folder else ""))
+        drive_client.delete_file(service, node_config.drive_access, existing["id"])
+        return f"deleted {name!r} from Drive" + (f" in folder {folder!r}" if folder else "")
+
     return {
         "http_get": _http_get,
         "get_state": get_state,
@@ -293,6 +359,8 @@ def _build_context(entry_name: str, log_buffer: list, notify_fn, trigger_type: s
         "ask_peer": ask_peer,
         "check_peer_result": check_peer_result,
         "email_peer": email_peer,
+        "save": save,
+        "delete": delete,
         # Added 2026-12-18 for the System Pairs replacing this node's own
         # raw Bash calls to queue_cli.py/shpid_cli.py/git (see
         # safehouse_v2/system_pairs/ and CLAUDE_node_template.md's

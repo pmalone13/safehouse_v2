@@ -100,7 +100,12 @@ functions: `http_get(url)`, `get_state(key)`/`set_state(key, value)`
 for remembering things between firings, `notify(subject, body)` to
 email Paul, `log(message)`, `now_iso()`, plus the `json`/`re` modules
 already available -- no other imports work, the execution sandbox
-blocks them), then run:
+blocks them. On a node with `drive_access` configured, `save(name,
+content, folder=None)` (create-or-overwrite a text file on Drive,
+auto-creating `folder` if it doesn't exist) and `delete(name,
+folder=None)` are also available -- added 2026-12-30, no tagging
+concept exists, matching the legacy pre-safehouse_v2 repo's own Drive
+sync code), then run:
 
     <the literal python interpreter path given to you at the start of this prompt> <the literal aag_cli.py path given to you at the start of this prompt -- NOT $SAFEHOUSE_V2_ROOT, see PERMISSIONS above> draft <name> \
       --description-file <path> --code-file <path> \

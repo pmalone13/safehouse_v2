@@ -94,6 +94,44 @@ def find_file_by_name(service, name: str, parent_id: str | None = None) -> dict 
     return files[0] if files else None
 
 
+def find_folder_by_name(service, name: str, parent_id: str | None = None) -> dict | None:
+    """Lookup-only counterpart to find_or_create_folder -- used by a
+    caller that should error on a missing folder rather than create
+    one (e.g. deleting a file scoped to a folder that doesn't exist
+    makes no sense to silently create). Filters on mimeType, unlike
+    find_file_by_name, so a plain file sharing the folder's name can
+    never be mistaken for it."""
+    query = (
+        f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    query += f" and '{parent_id}' in parents" if parent_id else " and 'root' in parents"
+    resp = service.files().list(q=query, fields="files(id, name)").execute()
+    files = resp.get("files", [])
+    return files[0] if files else None
+
+
+def find_or_create_folder(service, drive_access: str, name: str, parent_id: str | None = None) -> str:
+    """Returns the folder's id, creating it (under parent_id, or Drive
+    root if None) if it doesn't already exist -- same precedented
+    pattern confirmed directly against the legacy pre-safehouse_v2
+    'safehouse' repo's own google_client.find_or_create_folder() (asked
+    Ted to check his own legacy code, queue id 1731): a folder is just a
+    file with mimeType='application/vnd.google-apps.folder', looked up
+    first via find_folder_by_name and only created if nothing matched.
+    Write-gated the same as every other mutating call in this module --
+    but only at the actual create, never at the lookup, since finding an
+    existing folder isn't a mutation."""
+    existing = find_folder_by_name(service, name, parent_id=parent_id)
+    if existing:
+        return existing["id"]
+    _require_write(drive_access, "find_or_create_folder")
+    metadata = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+    if parent_id:
+        metadata["parents"] = [parent_id]
+    folder = service.files().create(body=metadata, fields="id").execute()
+    return folder["id"]
+
+
 def list_files_in_folder(service, parent_id: str) -> list[dict]:
     """Returns every non-trashed file directly inside one folder as
     {id, name, mimeType} dicts -- not recursive."""
