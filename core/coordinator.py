@@ -254,6 +254,43 @@ LOCAL_PAIR_MCP_SERVER_PATH = (
 # confusing to track down.
 LOCAL_PAIR_MCP_PYTHON = Path(sys.executable).as_posix()
 
+# PATH GUARD HOOK, added 2027-01-01 per Paul's direct instruction: a
+# spawned turn's Read/Write/Edit/Glob had no real path restriction at
+# all -- `ALLOWED_TOOLS` below only ever granted bare tool names, which
+# CLAUDE_node_template.md's own "What you can do" section already
+# documented honestly as "no sandboxing below the tool layer -- a trust
+# boundary stated in writing, not a technical wall." Confirmed live,
+# exactly as found on Ted: a turn could Read/Write anywhere the OS
+# account running this process could reach (home directory, anything).
+#
+# Fixed with a real Claude Code PreToolUse hook (core/path_guard_hook.py),
+# not a hand-rolled `Read(<pattern>)` permission rule -- confirmed by
+# direct inspection of the installed CLI binary's own embedded help text
+# that path-scoped permission rules exist, but their precedence against
+# a broad deny-everything counterpart is not clearly documented, and
+# getting that wrong either leaves the hole open or silently breaks
+# every node's legitimate within-tree IO. A PreToolUse hook is plain
+# Python deciding allow/deny, matching this repo's whole AAG/Pairs
+# philosophy of "deterministic code decides, never the model's own
+# judgment" -- and was verified LIVE before being wired in here: a real
+# `claude -p` spawn with this hook configured was confirmed (via the
+# CLI's own `permission_denials` field, not just the model's self-report)
+# to allow a Read/Write inside the allowed root and block an identical
+# call outside it, on both the Read+Glob root set and the
+# stricter Write+Edit-only root set.
+PATH_GUARD_HOOK_PATH = (Path(__file__).resolve().parent / "path_guard_hook.py").as_posix()
+PATH_GUARD_HOOK_SETTINGS = json.dumps({
+    "hooks": {
+        "PreToolUse": [{
+            "matcher": "Read|Write|Edit|Glob",
+            "hooks": [{
+                "type": "command",
+                "command": f'"{LOCAL_PAIR_MCP_PYTHON}" "{PATH_GUARD_HOOK_PATH}"',
+            }],
+        }],
+    },
+})
+
 ALLOWED_TOOLS = os.environ.get(
     "SAFEHOUSE_ALLOWED_TOOLS",
     # Real bug, found live 2026-12-19 on Ted's node: this used to
@@ -277,10 +314,11 @@ ALLOWED_TOOLS = os.environ.get(
     # file path; Bash is locked to the one aag_cli.py command family),
     # so it fell back to a hand-maintained reference index that can
     # drift from the real filesystem over time. Glob carries the exact
-    # same prose trust boundary as Read/Write/Edit already do (no
-    # path-level sandboxing either way -- stated in CLAUDE.md, not
-    # technically enforced), so this isn't a new risk tier, just closing
-    # a real capability gap every node had, not only Ted.
+    # same boundary as Read/Write/Edit already do -- at the time this
+    # was added, that boundary was prose-only (stated in CLAUDE.md, not
+    # technically enforced); PATH_GUARD_HOOK_SETTINGS above (added
+    # 2027-01-01) is what made it a real technical wall for all four
+    # tools at once, not just Glob specifically.
     f"Read,Write,Edit,Glob,WebSearch,WebFetch,Bash({LOCAL_PAIR_MCP_PYTHON} {AAG_CLI_PATH} *),mcp__pair__call_pair",
 )
 POLL_INTERVAL_SECONDS = float(os.environ.get("SAFEHOUSE_POLL_INTERVAL_SECONDS", "5"))
@@ -528,7 +566,12 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
         "stay-alive loop's own continuity. `call_pair` is matched on tool "
         "name only, so there's nothing left to get the formatting of.) "
         "Read/Write/Edit/WebSearch/WebFetch are otherwise unrestricted "
-        "within this directory tree, same trust boundary as always.\n\n"
+        "within this directory tree (plus read-only access to "
+        "$SAFEHOUSE_V2_ROOT and, if configured, "
+        "$SAFEHOUSE_LEGACY_PROJECT_DIR/$SAFEHOUSE_PHOTO_INBOX_DIR) -- "
+        "enforced by a real tool-layer hook now, not just a rule stated "
+        "in prose, so there is no reason to attempt a path outside these "
+        "roots.\n\n"
         "Once oriented, handle this message and produce a direct reply.\n\n"
         "IMPORTANT, read before replying: your reply is NOT whatever you say "
         "last in this conversation -- that old behavior proved unreliable. "
@@ -545,7 +588,8 @@ def build_prompt(msg: dict, node_name: str, legacy_project_dir: Path | None = No
     )
 
 
-def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None) -> SpawnResult:
+def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None,
+                  photo_inbox_dir: Path | None = None) -> SpawnResult:
     """Raises RuntimeError on any failure. Prompt goes through a real
     temp file, never a CLI arg or subprocess input= pipe -- a large
     prompt piped via input= can lose the race against the CLI's own
@@ -586,7 +630,8 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
 
     argv = [CLAUDE_BIN, "-p", "--output-format", "json", "--permission-mode", PERMISSION_MODE,
             "--allowedTools", ALLOWED_TOOLS, "--json-schema", FINAL_RESULT_JSON_SCHEMA,
-            "--mcp-config", mcp_config_path, "--strict-mcp-config"]
+            "--mcp-config", mcp_config_path, "--strict-mcp-config",
+            "--settings", PATH_GUARD_HOOK_SETTINGS]
     fd, tmp_path = tempfile.mkstemp(suffix=".prompt.txt")
     # SAFEHOUSE_V2_ROOT: this repo's own absolute path, passed into the
     # spawned turn's environment so its prompt (CLAUDE_node_template.md's
@@ -607,6 +652,12 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
     env = {
         **os.environ,
         "SAFEHOUSE_V2_ROOT": str(Path(__file__).resolve().parent.parent),
+        # Read by core/path_guard_hook.py -- the hook runs as the CLI's
+        # own child process, so relying on it inheriting a cwd that
+        # happens to match this spawn's `cwd=str(cwd)` below is an
+        # assumption not worth making; pass it explicitly instead, same
+        # reasoning as every other SAFEHOUSE_* value here.
+        "SAFEHOUSE_PROJECTS_DIR": str(cwd),
         "SAFEHOUSE_IDLE_WINDOW_SECONDS": str(IDLE_WINDOW_SECONDS),
         "SAFEHOUSE_FORCED_RESTART_SECONDS": str(FORCED_RESTART_SECONDS),
         "SAFEHOUSE_SESSION_STARTED_AT": _now().isoformat(),
@@ -626,6 +677,16 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
     # entirely otherwise (no empty-string placeholder to misinterpret).
     if legacy_project_dir is not None:
         env["SAFEHOUSE_LEGACY_PROJECT_DIR"] = str(legacy_project_dir)
+    # Read by core/path_guard_hook.py as a fourth allowed READ root --
+    # added 2027-01-01 alongside the path-guard hook itself, so a turn
+    # asked to look at something in its own node's picture inbox
+    # (core/photo_inbox.py, MCP-only picture-only drops) isn't hard-
+    # blocked by the same boundary this hook now enforces everywhere
+    # else. Every node gets a real photo_inbox_dir by default (see
+    # core/config.py), so this is set unconditionally whenever the
+    # caller passes one, same as SAFEHOUSE_V2_ROOT above.
+    if photo_inbox_dir is not None:
+        env["SAFEHOUSE_PHOTO_INBOX_DIR"] = str(photo_inbox_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
@@ -654,7 +715,8 @@ def spawn_claude(prompt: str, cwd: Path, legacy_project_dir: Path | None = None)
 
 
 def process_one(msg: dict, node_name: str, projects_dir: Path,
-                 legacy_project_dir: Path | None = None) -> None:
+                 legacy_project_dir: Path | None = None,
+                 photo_inbox_dir: Path | None = None) -> None:
     prior_retries = msg.get("retry_count", 0) or 0
     tag = msg.get("tag")
     tag_prefix = f"[tag={tag}] " if tag else ""
@@ -662,7 +724,7 @@ def process_one(msg: dict, node_name: str, projects_dir: Path,
               tag_prefix, msg["id"], msg["channel"], msg["source"], prior_retries)
     try:
         result = spawn_claude(build_prompt(msg, node_name, legacy_project_dir), cwd=projects_dir,
-                               legacy_project_dir=legacy_project_dir)
+                               legacy_project_dir=legacy_project_dir, photo_inbox_dir=photo_inbox_dir)
     except (subprocess.TimeoutExpired, RuntimeError) as e:
         # Real bug, found live 2026-12-11 (Rufus's own feedback message,
         # id=18, on bill-v2-test): a turn can correctly mark_done its
@@ -742,7 +804,8 @@ def main() -> None:
 
         msg = queue_db.claim_next(config.node_name)
         if msg is not None:
-            process_one(msg, config.node_name, config.projects_dir, config.legacy_project_dir)
+            process_one(msg, config.node_name, config.projects_dir, config.legacy_project_dir,
+                        config.photo_inbox_dir)
             continue
 
         time.sleep(POLL_INTERVAL_SECONDS)
