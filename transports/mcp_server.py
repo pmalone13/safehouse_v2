@@ -24,7 +24,7 @@ import time
 
 from mcp.server.mcpserver import MCPServer
 
-from core import envelope, file_storage, queue_db
+from core import envelope, file_storage, photo_inbox, queue_db
 from core.config import load_config
 from core.dispatch import handle as handle_fixed_command
 from core.logging_setup import get_logger
@@ -98,11 +98,32 @@ def ask(question: str, files: list[dict] | None = None, timeout_seconds: int = 1
     # materializing to received_files/ here too, matching every other
     # transport's own convention exactly.
     parsed = envelope.parse(question)
+    decoded = [(f["filename"], base64.b64decode(f["content_bytes_b64"])) for f in (files or [])]
+
+    # Picture-only short-circuit, added 2027-01-01 (queue id 1741/1742)
+    # -- MCP ask() ONLY, per Paul's direct instruction: text/Twilio keep
+    # handling a picture attachment through a real spawned turn,
+    # unchanged. Checked BEFORE anything is written to received_files/
+    # or enqueued as 'unclaimed' -- a live stay-alive session
+    # self-claims via queue_db.claim_next() faster than this process
+    # could otherwise intervene, so the gate has to run before the row
+    # is ever visible as claimable, not after.
+    if photo_inbox.maybe_handle_photo_only(parsed["message"], decoded):
+        saved_paths = photo_inbox.save_photos(CONFIG.photo_inbox_dir, decoded)
+        log.info("picture-only ask() -- saved %s file(s) to %s, no session spawned: %s",
+                  len(saved_paths), CONFIG.photo_inbox_dir, [f for f, _ in decoded])
+        noun = "picture" if len(saved_paths) == 1 else "pictures"
+        reply = f"Saved {len(saved_paths)} {noun} to {CONFIG.node_name}'s photo inbox -- no reply needed."
+        msg_id = queue_db.enqueue_done(
+            "mcp", "peer", {"text": parsed["message"], "files": []}, reply,
+            guid=parsed["guid"], context=parsed["context"], answers_ids=parsed["answers_ids"],
+        )
+        return _wire_reply(queue_db.get(msg_id))
+
     files_meta = []
-    for f in (files or []):
-        raw = base64.b64decode(f["content_bytes_b64"])
-        stored_path = file_storage.save("mcp", "peer", f["filename"], raw)
-        files_meta.append({"filename": f["filename"], "stored_path": stored_path})
+    for filename, raw in decoded:
+        stored_path = file_storage.save("mcp", "peer", filename, raw)
+        files_meta.append({"filename": filename, "stored_path": stored_path})
     payload = {"text": parsed["message"], "files": files_meta}
     msg_id = queue_db.enqueue("mcp", "peer", payload, guid=parsed["guid"],
                               context=parsed["context"], answers_ids=parsed["answers_ids"])

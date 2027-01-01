@@ -27,6 +27,7 @@
   "drive_client_secret_path": ".drive_client_secret.json",
   "drive_token_path": ".drive_token.json",
   "drive_account": "pmalone13@gmail.com",
+  "photo_inbox_dir": "data/photos",
   "aag_authorized_approvers": [
     "pmalone13@gmail.com"
   ],

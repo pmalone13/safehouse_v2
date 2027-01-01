@@ -66,6 +66,7 @@ class NodeConfig:
     drive_client_secret_path: Path | None
     drive_token_path: Path | None
     drive_account: str | None
+    photo_inbox_dir: Path
 
 
 def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
@@ -249,6 +250,25 @@ def load_config(path: Path = CONFIG_PATH) -> NodeConfig:
             REPO_ROOT / raw["drive_token_path"]
         ) if raw.get("drive_token_path") else None,
         drive_account=raw.get("drive_account"),
+        # Picture-only MCP ask() hook, added 2027-01-01 (queue id 1741,
+        # Rufus/Paul's ask, reviewed in projects/safehouseV2Design/
+        # photo_inbox_proposal.md). Unlike every other optional field
+        # above, this one is NOT "absent by default" -- Paul's own
+        # framing was that he wants the option of sending pictures to
+        # any node (Ted, Rufus, Bill alike) via the camera/SafeHouse-app
+        # tool, so every node gets a real, working default without
+        # needing its own node_config.json touched. "data/photos" (a
+        # sibling of projects_dir, same REPO_ROOT-relative resolution)
+        # is deliberately NOT under received_files/ -- that directory is
+        # gitignored the same way (no directory literally named "data"
+        # is covered by any of this repo's own !-unignore rules, so
+        # nothing under it is ever tracked regardless of extension),
+        # but semantically this is a different kind of folder: one
+        # meant to be browsed/tailed live by Paul or the node's own
+        # human, not an internal audit-trail store like received_files/.
+        # Override per node (e.g. a different drive/mount) by setting
+        # "photo_inbox_dir" in that node's own node_config.json.
+        photo_inbox_dir=(REPO_ROOT / raw.get("photo_inbox_dir", "data/photos")).resolve(),
     )
 
 
