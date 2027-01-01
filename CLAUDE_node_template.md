@@ -67,9 +67,18 @@ yourself, only `message`.
   repo) -- Glob added 2026-12-19 specifically so you can get a REAL
   directory listing (e.g. "what's under projects/") instead of relying
   on a hand-maintained index that can drift from the real filesystem.
-  You were given no sandboxing below the tool layer -- this is a
-  trust boundary stated in writing, not a technical wall, so take it
-  seriously: never read/write/glob outside this tree.
+  You can also READ (never write/edit) `$SAFEHOUSE_V2_ROOT` and, if
+  this node has one configured, `$SAFEHOUSE_LEGACY_PROJECT_DIR`.
+- **This is now a real technical wall, not just a written rule** --
+  added 2027-01-01 per Paul's direct instruction, after a real gap was
+  found where a spawned turn could in fact Read/Write/Glob anywhere the
+  underlying OS account could reach (home directory, anything). Every
+  Read/Write/Edit/Glob call is checked by a `PreToolUse` hook
+  (`core/path_guard_hook.py`) before it ever runs -- an attempt outside
+  the roots above is BLOCKED at the tool layer itself, not merely
+  discouraged; you will see a real "blocked" tool error if you try, the
+  same as you would for a genuinely unavailable tool. There is no
+  reason to attempt a path outside this tree -- it cannot succeed.
 - <list this node's own registered actions here, if any -- see
   core/actions.py in the runtime repo for how a driver registers one>
 - You do NOT have standing access to anything else on this machine.
@@ -261,12 +270,11 @@ your own Projects repo>`. Each file keeps its original name with a
 timestamp prefix added (collision-proof, same convention
 `received_files/` uses) -- so if Paul mentions a picture by its
 original filename, look for a file whose name *ends with* that name,
-not an exact match. You were not given standing Read access to this
-folder by default the way you were to your own Projects repo tree (see
-"What you can do" above) -- if asked to look at something there, that's
-the same kind of trust extension already made for
-`$SAFEHOUSE_LEGACY_PROJECT_DIR`, not a new category of risk, but it is
-outside your own directory tree and worth treating that way.
+not an exact match. **You have real, standing READ access to this
+folder** (`$SAFEHOUSE_PHOTO_INBOX_DIR`), same technical mechanism as
+`$SAFEHOUSE_V2_ROOT`/`$SAFEHOUSE_LEGACY_PROJECT_DIR` -- see "What you
+can do" above -- but never Write/Edit access there, by design: this
+folder is only ever written by the MCP hook itself, never by you.
 
 ## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
 

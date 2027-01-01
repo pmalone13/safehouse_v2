@@ -1514,3 +1514,128 @@ WITH a caption enqueues normally with a real `received_files/...`
 `stored_path`, unchanged from pre-existing behavior. Not yet tested
 against a real inbound picture from the actual SafeHouse phone app --
 only a synthetic JPEG signature, through the real code path.
+
+## PATH GUARD HOOK -- A REAL TECHNICAL WALL ON READ/WRITE/EDIT/GLOB (2027-01-01)
+
+Per Paul's direct instruction: review Ted's IO scope. Found exactly
+what he suspected -- a spawned turn could Read/Write/Glob anywhere the
+OS account running `core/coordinator.py` could reach (home directory,
+anything else), not just its own Projects repo. This was a known,
+honestly-documented gap, not a surprise bug:
+`CLAUDE_node_template.md`'s own "What you can do" section used to say
+"no sandboxing below the tool layer -- this is a trust boundary stated
+in writing, not a technical wall." `--allowedTools` only ever granted
+bare tool names (`Read,Write,Edit,Glob`, no path scoping at all), and
+`cwd` being set to `projects_dir` was the only thing keeping a turn's
+IO anywhere near its own tree -- purely a convention, never enforced.
+
+**Two other designs were considered and rejected, both for the same
+reason: too much uncertainty for a real security boundary**:
+1. Moving ALL file IO behind new System Pairs ("only allow IO using
+   Pairs" was the first framing raised) -- rejected as the first move
+   here specifically, not because the idea is wrong, but because it's
+   a much bigger change (every `Write`/`Edit` call in the existing
+   AAG-authoring flow in `CLAUDE_node_template.md` would need a new
+   shape) for a problem with a simpler fix available.
+2. Hand-rolled path-scoped `permissions.allow`/`permissions.deny`
+   rules (e.g. `Read(<dir>/**)`) -- real, documented syntax (confirmed
+   by direct inspection of the installed Claude Code binary's own
+   embedded settings-schema reference text), but its exact precedence
+   against a broad deny-everything counterpart is not clearly
+   documented anywhere fetchable, and getting that wrong either leaves
+   the hole open or silently breaks every node's legitimate within-tree
+   IO with no obvious symptom.
+
+**What shipped instead, Paul's own suggestion**: a real Claude Code
+`PreToolUse` hook -- "we can easily and simply add a hook in python
+that prevents from looking anywhere but root folder down." Plain
+Python deciding allow/deny, matching this repo's whole AAG/Pairs
+philosophy (deterministic code decides, never the model's own
+judgment), with a hook contract simple enough to verify by direct
+testing rather than trusting documentation alone.
+
+**`core/path_guard_hook.py`** (new): reads the standard `PreToolUse`
+stdin JSON (`{"tool_name", "tool_input", ...}` -- confirmed exact shape
+by direct inspection of the installed CLI binary's own embedded help
+text, not assumed), checks `tool_input.file_path` (Read/Write/Edit) or
+`tool_input.path`/`pattern` (Glob -- an absolute or `..`-traversing
+*pattern* is checked too, not just the separate `path` field, since a
+pattern alone can still escape the intended root) against this node's
+allowed roots, and **exits with code 2** to block -- confirmed by
+direct inspection that exit code 2 is the ONLY exit code that actually
+blocks a `PreToolUse` call; any other non-zero code is shown to the
+user but the tool call still proceeds. Read/Glob may resolve under
+`SAFEHOUSE_PROJECTS_DIR`, `SAFEHOUSE_V2_ROOT`, and (if configured)
+`SAFEHOUSE_LEGACY_PROJECT_DIR`/`SAFEHOUSE_PHOTO_INBOX_DIR`; Write/Edit
+may resolve under `SAFEHOUSE_PROJECTS_DIR` only -- `safehouse_v2`
+itself, the legacy dir, and the photo inbox are all read-only to a
+turn, matching policy already stated elsewhere in this file ("this
+node is read-only against `safehouse_v2`").
+
+**Real, live-found platform bug, fixed before shipping**: an absolute-
+path check using bare `os.path.isabs()` is NOT reliable across both
+platforms this hook has to run on -- confirmed by direct test that
+`os.path.isabs("/etc/**")` returns `False` on Windows (no drive letter,
+so `ntpath` doesn't consider it absolute) while the identical string
+correctly reports `True` via `posixpath.isabs()` on Linux (where Ted
+and Rufus actually run). A Glob `pattern` is free-form glob syntax, not
+validated by the CLI as a real path for the current platform, so
+`_looks_absolute()` checks both `ntpath`/`posixpath` flavors regardless
+of which OS the hook happens to be running on.
+
+**`core/coordinator.py`** gained `PATH_GUARD_HOOK_PATH`/
+`PATH_GUARD_HOOK_SETTINGS` (module-level, mirroring `AAG_CLI_PATH`'s
+own "compute once, reuse" shape) and a `--settings` argument on every
+spawn registering this hook for `Read|Write|Edit|Glob`. `spawn_claude()`
+now also sets `SAFEHOUSE_PROJECTS_DIR` (the hook's own child process
+can't be assumed to inherit a cwd that matches the session's, so it's
+passed explicitly rather than relied upon) and, when the caller has
+one, `SAFEHOUSE_PHOTO_INBOX_DIR` (threaded through `process_one()`
+from `config.photo_inbox_dir`, same shape as the existing
+`legacy_project_dir` threading).
+
+**Verified LIVE, twice, before being trusted** -- not just argued from
+documentation, since `claude -p --print`'s own help text warns that
+"Settings files that fail validation are silently ignored in this mode
+(no error dialog is shown)," meaning a malformed hook config could fail
+completely silently: (1) a real `claude -p` spawn (hand-built argv,
+same shape as `spawn_claude()`) asked to `Read` a file inside an
+allowed root and a second file (`C:\Windows\win.ini`) outside every
+allowed root -- the first succeeded with real file content returned,
+the second was blocked, confirmed via the CLI's OWN
+`permission_denials` field in the structured JSON output, independent
+of anything the model itself claimed. (2) The identical test repeated
+for `Write`, through the REAL `core.coordinator.spawn_claude()`
+function itself (not hand-rolled argv) -- a write inside
+`projects_dir` actually created the file on disk; an identical write
+targeted at `safehouse_v2`'s own root was blocked, and the filesystem
+itself confirms the target file was never created. Bill's own node was
+then cleanly restarted (`scripts/stop_node.py` + `scripts/run_node.py`,
+verifying zero stray `python.exe` processes and port 8765 free both
+before and after, same discipline as every prior restart in this
+project) and is running with this hook live.
+
+**Scope**: this change lands in the shared `safehouse_v2` runtime, so
+it applies to every node once pulled -- not Ted-specific code, even
+though Ted's own gap is what prompted the review. Ted's and Rufus's own
+restart/pull is Paul's own hands, same precedent as every other
+shared-runtime change in this project (see the DRIVE WRITE/READ PAIRS
+section above for the identical "architect session applies it here,
+Paul pulls+restarts there" split).
+
+**`CLAUDE_node_template.md`'s "What you can do" section updated** to
+state this plainly: the old "trust boundary stated in writing, not a
+technical wall" language is gone, replaced with "this is now a real
+technical wall... you will see a real 'blocked' tool error if you try,
+the same as you would for a genuinely unavailable tool." The spawn
+prompt itself (`core/coordinator.py`'s `build_prompt()`) was updated
+the same way, so a live turn is told the accurate, current story
+rather than an outdated one.
+
+**Not yet covered by this hook, worth naming explicitly**: `Bash` is
+already separately locked to the `aag_cli.py` command family (a
+different, pre-existing mechanism, unaffected by this change) and
+`mcp__pair__call_pair`'s own System Pairs each enforce their own scope
+in their own Python -- this hook is specifically the Read/Write/Edit/
+Glob gap Ted's review surfaced, not a general-purpose sandbox for
+every tool this codebase grants.
