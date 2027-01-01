@@ -236,6 +236,38 @@ explicitly in THIS node's own CLAUDE.md -- the shared template here has
 no way to know what any one node's directory structure actually
 contains.
 
+## Picture inbox -- pictures sent via MCP with no caption never reach you
+
+Added 2027-01-01 per Paul's direct instruction. If an `ask()` call
+arrives over MCP carrying ONE OR MORE pictures and NO real text, it
+never reaches a turn at all -- `transports/mcp_server.py` saves the
+picture(s) straight to this node's own picture inbox and replies
+inline, with no queue row ever claimable and no session spawned. This
+is deliberate, not a bug: Paul's camera (attached to the SafeHouse
+phone app) is meant to drop a picture somewhere reviewable without
+costing a full turn every time. **This only ever applies to MCP
+`ask()`** -- a picture sent over text or email still reaches you as a
+normal message, unchanged.
+
+A picture that arrives WITH a caption (any real text alongside it)
+is NOT affected by this -- it reaches you exactly like any other
+file attachment, with its `stored_path` under `received_files/` in
+your prompt as usual.
+
+**Where to find a picture-only drop**: `<this node's own resolved
+photo_inbox_dir -- check node_config.json's "photo_inbox_dir" if set,
+otherwise it's "data/photos" next to $SAFEHOUSE_V2_ROOT, NOT inside
+your own Projects repo>`. Each file keeps its original name with a
+timestamp prefix added (collision-proof, same convention
+`received_files/` uses) -- so if Paul mentions a picture by its
+original filename, look for a file whose name *ends with* that name,
+not an exact match. You were not given standing Read access to this
+folder by default the way you were to your own Projects repo tree (see
+"What you can do" above) -- if asked to look at something there, that's
+the same kind of trust extension already made for
+`$SAFEHOUSE_LEGACY_PROJECT_DIR`, not a new category of risk, but it is
+outside your own directory tree and worth treating that way.
+
 ## SHPID PROTOCOL -- an out-of-band way for Paul to watch or reach you directly
 
 The message queue only reaches you through whatever transport

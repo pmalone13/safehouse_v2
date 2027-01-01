@@ -1359,3 +1359,158 @@ token from this repo -- only `core/config.py`'s loading/validation and
 `transports/drive_client.py`'s write-gate logic have been exercised,
 both with synthetic/unit-style checks, no real OAuth credentials
 configured anywhere in this repo as of writing this.
+
+## EMAIL BASELINE/DEDUP PERSISTENCE (2027-01-01)
+
+Fixes a real incident on Rufus (queue id 1738, relayed by Rufus/Paul,
+reviewed in `projects/safehouseV2Design/email_baseline_persistence_proposal.md`):
+a peer email from Ted arrived while Rufus's node was off; the next
+start logged `"seeded baseline for peer 'ted' with 1 existing
+attachment(s) -- none of these will be enqueued"` and silently dropped
+it -- no queue row, no warning to anyone. Confirmed by direct read that
+`transports/paul_email_transport.py` has the identical gap (not yet
+hit live there).
+
+**Root cause**: `transports/email_transport.py`'s `_seeded_peers`/
+`_seen_ids` and `transports/paul_email_transport.py`'s `_seeded`/
+`_seen_ids` were ALL module-level, in-memory only. Every process
+restart was therefore indistinguishable from a peer's genuine first
+contact -- a restart mid-backlog re-ran the one-time "seed and skip,
+don't enqueue any of this" step a second time, against mail that had
+actually arrived while the node was down.
+
+**Fix**: two new tables in `core/queue_db.py` (next to the existing
+`outage_notice` table) -- `transport_baseline` (`source_key` primary
+key, presence = "this source has ever been seeded") and
+`transport_seen` (`source_key`, `item_id` -- "has this specific
+item already been handled"). Deliberately two tables, not one: a
+combined table would make a genuine 0-count seed indistinguishable
+from "nothing seen yet." New functions `is_baseline_seeded()`/
+`set_baseline_seeded()`/`is_seen()`/`mark_seen()`, all idempotent
+(`ON CONFLICT ... DO NOTHING`).
+
+`source_key` convention: `f"email_peer:{peer_name}"` per registered
+peer, `"paul_email"` for the one shared Paul-facing inbox. Both
+transports keep their original in-memory sets too, as a same-process
+fast path layered on top of the now-persisted check -- avoids a DB
+round-trip on every attachment within one poll cycle, falls back to
+the persisted table across a restart when the in-memory set is empty
+again. `mark_seen()` is called at EVERY disposition point a message
+can take (the real enqueue, a fixed-command reply, a dropped bare ack,
+an undecryptable attachment, a self-sent skip, an unauthorized-voice
+skip, a legacy relay) -- not just the real enqueue path, which
+previously was the ONLY point with any persisted backstop at all
+(`queue_db.enqueue()`'s own `external_id` dedup).
+
+**Upgrade path for already-shipped nodes** (no `transport_baseline` row
+exists yet for any `source_key`, which is true for every node on its
+first restart after this lands): behaves exactly like a genuine first
+contact -- correct, not a regression, since there is truly no saved
+state to trust yet. The seed log line was reworded to say so
+explicitly (`"no saved baseline found for %r -- seeding now (either a
+genuine first contact, or this node's first start since the
+baseline-persistence fix landed -- see queue id 1738)"`) so this case
+is never confused with a real new peer's first contact when reading
+logs later. Confirmed live on Bill's own restart applying this fix:
+both `email_peer:ted`/`email_peer:rufus` and `paul_email` correctly
+took this upgrade path once, and `transport_baseline`/`transport_seen`
+rows persisted in `queue.db` afterward.
+
+**Known, separate limitation, NOT fixed here** (Rufus's own point 5):
+`google_client.list_new_messages()` has no `pageToken` support at all,
+so a search matching more than the fixed page cap (10 for peer email,
+25 for Paul-facing) returns the same newest-N results forever, never
+surfacing older matches past the cap. Persisting dedup does not by
+itself fix a backlog longer than one page. Low practical exposure
+today (a peer's backlog while briefly off is expected to be small),
+but a genuinely long outage could hit it -- worth its own follow-up
+(threading `pageToken` through and looping within `ingest()` until
+exhausted or a sane cap), not folded into this fix.
+
+**Not decided, left open**: whether `transport_seen` ever needs
+pruning (unbounded growth over a node's life, same class of concern
+`paul_email_transport.py`'s own `MAX_SEEN_IDS`-triggered in-memory
+clear already handles for its same-process set) -- no immediate
+concern at pilot scale.
+
+## MCP-ONLY PICTURE-INBOX HOOK (2027-01-01)
+
+Per Paul's direct instruction (relayed by Rufus, queue id 1741/1742,
+reviewed in `projects/safehouseV2Design/photo_inbox_proposal.md`):
+when an inbound MCP `ask()` call carries no real text and every
+attached file is a picture, the picture(s) are saved straight to disk
+and the call returns immediately -- no queue row ever sits
+`'unclaimed'`, no Claude turn is spawned. **Deliberately scoped to the
+MCP `ask()` tool ONLY** -- Paul's own framing: the camera is an
+extension of his comms with Ted specifically, and text/Twilio must
+NOT get this short-circuit; a picture arriving over either of those
+channels keeps going through a real spawned turn exactly as before.
+`transports/twilio_webhook.py` and `transports/paul_email_transport.py`
+are completely unchanged by this feature -- only
+`transports/mcp_server.py`'s `ask()` imports the new module below. (A
+separate, NOT yet built, proposal -- `twilio_text_plus_photo_proposal.md`,
+filed the same day for qid 1742's own follow-up about a Twilio text
+carrying BOTH words and a picture -- is unrelated scope, left for a
+future decision.)
+
+**`core/config.py`** gained `photo_inbox_dir: Path`, resolved relative
+to `REPO_ROOT` like `projects_dir`. Deliberately NOT "absent by
+default" like nearly every other optional field in this file -- Paul
+wants the option of sending a picture to any node (Ted, Rufus, Bill
+alike) via the camera/SafeHouse-app tool, so every node gets a real,
+working default (`"data/photos"`) with no `node_config.json` edit
+required; override per node only if a different location is wanted.
+`"data/photos"` is covered by the existing deny-by-default `*` gitignore
+rule same as `received_files/` (confirmed live: `git check-ignore -v`
+on a test file under it), but is a semantically different folder --
+meant to be browsed/tailed live by a human, not an internal audit-trail
+store.
+
+**`core/photo_inbox.py`** (new) -- `is_image(data)` is a magic-byte
+header check (JPEG/PNG/GIF fixed signatures, WEBP's RIFF+WEBP
+container check), never MIME/extension alone, since a transport's own
+stated MIME type isn't always trustworthy (same reasoning
+`core/voice_transcribe.py`'s `is_audio()` already documents for audio)
+-- no new dependency (e.g. Pillow), consistent with this repo's "plain
+Python over managed platforms" philosophy. `save_photos()` writes each
+file to a temp name then renames into place -- NEW hardening beyond
+`core/file_storage.py`'s own `save()` (confirmed by re-reading it: it
+writes straight to the final path, no temp-then-rename), needed here
+specifically because this folder, unlike `received_files/`, is meant
+to be read live while a save may be in progress.
+`maybe_handle_photo_only(text, files)` is the single decision point:
+true only when text is empty/whitespace AND every file is a real image
+by content.
+
+**`core/queue_db.py`** gained `enqueue_done()` -- a single INSERT with
+`status='done'` already set, a reply, a freshly minted `reply_guid`,
+and `completed_at`, all in ONE statement. This is NOT just
+`enqueue()` followed by `mark_done()`: chaining those two would leave
+the row briefly sitting `'unclaimed'` and genuinely claimable by a live
+stay-alive session in between (confirmed by reading `claim_next()`'s
+own `WHERE status = 'unclaimed'`) -- exactly the race this feature
+exists to avoid, since a picture-only message must never reach a
+spawned turn at all. Same `external_id` pre-existing-row dedup as
+`enqueue()`, kept for interface symmetry even though today's one
+caller (`ask()`) doesn't pass one.
+
+**`transports/mcp_server.py`'s `ask()`**: decodes every attached file's
+bytes up front, then checks `photo_inbox.maybe_handle_photo_only()`
+BEFORE anything is written to `received_files/` or enqueued as
+`'unclaimed'` -- the gate has to run before the row is ever visible as
+claimable, not after, same reasoning the design review already flagged.
+On a match: `photo_inbox.save_photos()` to `CONFIG.photo_inbox_dir`,
+then `queue_db.enqueue_done()` with a plain confirmation reply,
+returned via the same `_wire_reply()` envelope wrapping every other
+`ask()`/`check_result()` response. No match: falls through to the
+exact same `file_storage.save()` + `queue_db.enqueue()` path as before,
+byte-for-byte unchanged.
+
+Verified live on Bill's own node (clean restart, real `ask()` calls
+through the actual MCP tool function, a synthetic temp `queue.db` for
+the isolated unit checks): a picture with no caption saves to
+`photo_inbox_dir` and leaves nothing claimable; the identical picture
+WITH a caption enqueues normally with a real `received_files/...`
+`stored_path`, unchanged from pre-existing behavior. Not yet tested
+against a real inbound picture from the actual SafeHouse phone app --
+only a synthetic JPEG signature, through the real code path.
