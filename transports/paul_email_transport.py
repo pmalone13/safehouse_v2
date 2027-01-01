@@ -79,8 +79,16 @@ def _move_to_processed(service, message_id: str | None,
     google_client.move_message_label(service, message_id, source_label_id, processed_label_id)
 
 
+# PERSISTED 2027-01-01, same fix/incident as transports/email_transport.py's
+# own _seen_ids/_seeded_peers (queue id 1738, confirmed by direct read
+# that this file has the identical gap, not yet hit live here) --
+# _seen_ids/_seeded below are now a same-process fast path layered on
+# top of queue_db's transport_baseline/transport_seen tables
+# (source_key="paul_email", one shared inbox -> one key, matching the
+# single _seeded/_seen_ids globals this file already had).
 _seen_ids: set[str] = set()
 _seeded = False
+_BASELINE_KEY = "paul_email"
 
 
 def ingest(service, config, query: str = "in:inbox",
@@ -109,13 +117,36 @@ def ingest(service, config, query: str = "in:inbox",
     this is a config decision, not a code change, per node."""
     global _seeded
     messages = google_client.list_new_messages(service, query=query, max_results=25)
-    new_ids = [m["id"] for m in messages if m["id"] not in _seen_ids]
+    new_ids = [m["id"] for m in messages
+               if m["id"] not in _seen_ids and not queue_db.is_seen(_BASELINE_KEY, m["id"])]
 
     if not _seeded:
-        _seen_ids.update(m["id"] for m in messages)
+        if not queue_db.is_baseline_seeded(_BASELINE_KEY):
+            # No saved baseline -- either a genuine first contact for
+            # this inbox, or this node's first start since the
+            # baseline-persistence fix landed (queue id 1738). Mark
+            # every currently-matching message as already-seen, in both
+            # the fast-path set and the persisted table, without
+            # enqueueing any of it.
+            for m in messages:
+                _seen_ids.add(m["id"])
+                queue_db.mark_seen(_BASELINE_KEY, m["id"])
+            queue_db.set_baseline_seeded(_BASELINE_KEY)
+            log.info("no saved baseline found for 'paul_email' -- seeding now (either a genuine "
+                      "first contact, or this node's first start since the baseline-persistence "
+                      "fix landed -- see queue id 1738) -- %s existing message(s) marked seen, "
+                      "none enqueued", len(messages))
+            _seeded = True
+            return 0
+        # A saved baseline already exists -- don't re-seed, and don't
+        # return early: fall through to process new_ids normally,
+        # relying on queue_db.is_seen() (already applied above) to
+        # correctly skip whatever was already handled before this
+        # restart. This is the actual bug fix -- before this, a bare
+        # restart of an already-seeded inbox looked identical to a
+        # genuine first contact and silently re-seeded (dropping)
+        # anything that arrived while the node was off.
         _seeded = True
-        log.info("seeded baseline with %s existing message(s)", len(messages))
-        return 0
 
     enqueued = 0
     for message_id in reversed(new_ids):  # oldest-of-the-new first
@@ -136,6 +167,7 @@ def ingest(service, config, query: str = "in:inbox",
         # self-send can never loop through legacy's queue either.
         if config.gmail_account and config.gmail_account in detail["sender"]:
             _seen_ids.add(message_id)
+            queue_db.mark_seen(_BASELINE_KEY, message_id)
             _move_to_processed(service, message_id, source_label_id, processed_label_id)
             log.info("skipped self-sent email from=%r subject=%r message_id=%s "
                       "-- this node's own outbound reply, not new inbound traffic",
@@ -160,6 +192,7 @@ def ingest(service, config, query: str = "in:inbox",
             sender_phone = voice_notification.extract_sender_phone(detail["subject"])
             if not voice_notification.is_authorized(sender_phone):
                 _seen_ids.add(message_id)
+                queue_db.mark_seen(_BASELINE_KEY, message_id)
                 _move_to_processed(service, message_id, source_label_id, processed_label_id)
                 log.info("skipped text from unauthorized/unknown phone=%r subject=%r message_id=%s",
                           sender_phone, detail["subject"], message_id)
@@ -185,6 +218,7 @@ def ingest(service, config, query: str = "in:inbox",
                     config.legacy_queue_db_path, detail["sender"], detail["subject"], remaining_body,
                 )
                 _seen_ids.add(message_id)
+                queue_db.mark_seen(_BASELINE_KEY, message_id)
                 _move_to_processed(service, message_id, source_label_id, processed_label_id)
                 log.info("relayed to legacy [mode=%s legacy_tag=%s] email from=%r message_id=%s",
                           mode, is_legacy, detail["sender"], message_id)
@@ -273,6 +307,7 @@ def ingest(service, config, query: str = "in:inbox",
         # same message_id next poll will no-op instead of double-enqueueing.
         queue_db.enqueue(CHANNEL, detail["sender"], payload, tag=tag, external_id=message_id)
         _seen_ids.add(message_id)
+        queue_db.mark_seen(_BASELINE_KEY, message_id)
         if tag:
             log.info("enqueued TEST-tagged [%s] email from=%r message_id=%s", tag, detail["sender"], message_id)
         else:

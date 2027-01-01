@@ -103,6 +103,17 @@ def _is_bare_ack(text: str) -> bool:
 # gets configured later, while this process keeps running -- exactly
 # what happened here -- gets its own backlog seeded on first encounter,
 # not just at process startup.
+#
+# PERSISTED 2027-01-01 -- real incident on Rufus (queue id 1738): both
+# _seen_ids and _seeded_peers below lived ONLY in memory, so every
+# process restart was indistinguishable from "this peer's true first
+# contact" -- a peer email that arrived while the node was off got
+# silently seeded away (not enqueued) on the very next start, with no
+# warning to Paul or the sender. _seen_ids/_seeded_peers are now a
+# same-process fast path layered on top of queue_db's transport_baseline/
+# transport_seen tables (source_key=f"email_peer:{peer_name}"), which
+# survive a restart -- see core/queue_db.py's own comment for why this
+# is two tables, not one.
 _seen_ids: set[str] = set()
 _seeded_peers: set[str] = set()
 
@@ -168,24 +179,38 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
             max_results=10,
         )
 
+        source_key = f"email_peer:{peer_name}"
         if peer_name not in _seeded_peers:
-            # First time THIS peer's key has been usable -- mark every
-            # currently-matching message+attachment as already-seen
-            # WITHOUT decrypting or enqueueing any of it, so this
-            # node's first real poll never replays a peer's entire
-            # pre-existing mailbox history as if it were brand new.
-            # Deliberately per-peer, not a single process-wide flag --
-            # see this module's own incident note above.
-            seeded_count = 0
-            for m in messages:
-                detail = google_client.get_message_detail(service, m["id"])
-                for idx in range(len(detail["attachments"])):
-                    _seen_ids.add(f"{m['id']}:{idx}")
-                    seeded_count += 1
+            if not queue_db.is_baseline_seeded(source_key):
+                # Genuinely no saved baseline for this peer -- either a
+                # real first contact, or this node's first start since
+                # the baseline-persistence fix landed (queue id 1738).
+                # Mark every currently-matching message+attachment as
+                # already-seen, in BOTH the fast-path set and the
+                # persisted table, WITHOUT decrypting or enqueueing any
+                # of it, so this poll never replays a peer's entire
+                # pre-existing mailbox history as if it were brand new.
+                seeded_count = 0
+                for m in messages:
+                    detail = google_client.get_message_detail(service, m["id"])
+                    for idx in range(len(detail["attachments"])):
+                        dedup_id = f"{m['id']}:{idx}"
+                        _seen_ids.add(dedup_id)
+                        queue_db.mark_seen(source_key, dedup_id)
+                        seeded_count += 1
+                queue_db.set_baseline_seeded(source_key)
+                log.info("no saved baseline found for peer %r -- seeding now (either a genuine "
+                          "first contact, or this node's first start since the baseline-persistence "
+                          "fix landed -- see queue id 1738) -- %s existing attachment(s) marked "
+                          "seen, none enqueued", peer_name, seeded_count)
+                _seeded_peers.add(peer_name)
+                continue
+            # A saved baseline already exists (this peer was seeded by
+            # an earlier process run) -- don't re-seed, and don't skip
+            # this poll: fall through to the main loop below, which
+            # relies on queue_db.is_seen() to correctly skip whatever
+            # was already handled before this restart.
             _seeded_peers.add(peer_name)
-            log.info("seeded baseline for peer %r with %s existing attachment(s) -- "
-                      "none of these will be enqueued", peer_name, seeded_count)
-            continue
 
         for m in messages:
             detail = google_client.get_message_detail(service, m["id"])
@@ -225,10 +250,18 @@ def ingest(service, node_name: str, processed_label_id: str | None = None) -> in
                 # dedup; the real, freshly-fetched attachment_id is
                 # still what's passed to download_attachment() below.
                 dedup_id = f"{m['id']}:{idx}"
-                if dedup_id in _seen_ids:
+                if dedup_id in _seen_ids or queue_db.is_seen(source_key, dedup_id):
                     continue
                 handled_something_new = True
                 _seen_ids.add(dedup_id)
+                # Persisted immediately, before the decrypt attempt --
+                # so an undecryptable attachment, a fixed-command reply,
+                # and a dropped bare ack are all recorded here exactly
+                # the same as a real enqueue (queue_db.enqueue()'s own
+                # external_id dedup below is a belt-and-suspenders
+                # backstop for the real-enqueue path specifically, not
+                # a substitute for this).
+                queue_db.mark_seen(source_key, dedup_id)
                 raw = google_client.download_attachment(service, m["id"], att["attachment_id"])
                 try:
                     decrypted = crypto.decrypt_bytes(raw, key)

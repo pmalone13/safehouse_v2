@@ -59,6 +59,35 @@ def _connect() -> sqlite3.Connection:
             last_notified_at TEXT
         )
     """)
+    # Added 2027-01-01 per the email-backlog fix (queue id 1738, Rufus/
+    # Paul) -- every transport's own "have I seeded/handled this
+    # already" tracking used to live ONLY in a module-level in-memory
+    # set (email_transport.py's _seeded_peers/_seen_ids,
+    # paul_email_transport.py's _seeded/_seen_ids), so a node restart
+    # could never tell "this peer's backlog was already legitimately
+    # seeded/handled before" from "this is this peer's true first
+    # contact" -- a real incident on Rufus lost a genuine peer email
+    # this way. Two tables, not one, because they answer two different
+    # questions: transport_baseline is "has this source ever been
+    # seeded" (presence of a row = yes); transport_seen is "has this
+    # specific item already been handled" (one row per peer-attachment
+    # or per-message, same granularity the old in-memory sets already
+    # used). A single combined table would make a genuine 0-count seed
+    # indistinguishable from "nothing seen yet."
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS transport_baseline (
+            source_key TEXT PRIMARY KEY,
+            seeded_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS transport_seen (
+            source_key TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            seen_at TEXT NOT NULL,
+            PRIMARY KEY (source_key, item_id)
+        )
+    """)
     conn.commit()
     return conn
 
@@ -108,6 +137,103 @@ def enqueue(channel: str, source: str, payload: dict, tag: str | None = None,
         "INSERT INTO messages (channel, source, payload, created_at, tag, guid, context, "
         "answers_ids, external_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (channel, source, json.dumps(payload), datetime.now(timezone.utc).isoformat(), tag,
+         guid or envelope.new_guid(), context, json.dumps(list(answers_ids or [])), external_id),
+    )
+    conn.commit()
+    row_id = cur.lastrowid
+    conn.close()
+    return row_id
+
+
+def is_baseline_seeded(source_key: str) -> bool:
+    """Has this source (a peer, or the Paul-facing inbox) ever had its
+    pre-existing backlog seeded-away on a prior start of ANY process
+    (this one or an earlier one) -- unlike the old in-memory
+    _seeded/_seeded_peers flags, this survives a restart, which is the
+    entire point of this table's existence."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT 1 FROM transport_baseline WHERE source_key = ?", (source_key,)
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def set_baseline_seeded(source_key: str) -> None:
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO transport_baseline (source_key, seeded_at) VALUES (?, ?) "
+        "ON CONFLICT(source_key) DO NOTHING",
+        (source_key, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def is_seen(source_key: str, item_id: str) -> bool:
+    conn = _connect()
+    row = conn.execute(
+        "SELECT 1 FROM transport_seen WHERE source_key = ? AND item_id = ?",
+        (source_key, item_id),
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_seen(source_key: str, item_id: str) -> None:
+    """Idempotent -- safe to call more than once for the same
+    (source_key, item_id), which happens in practice (a transport's own
+    in-memory set is checked first as a same-process fast path, so this
+    is only ever a true no-op write on a cache hit, never a correctness
+    issue)."""
+    conn = _connect()
+    conn.execute(
+        "INSERT INTO transport_seen (source_key, item_id, seen_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(source_key, item_id) DO NOTHING",
+        (source_key, item_id, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def enqueue_done(channel: str, source: str, payload: dict, reply: str,
+                  guid: str | None = None, context: str | None = None,
+                  answers_ids: list[str] | None = None, external_id: str | None = None) -> int:
+    """Records a message that was fully handled INLINE -- no spawned
+    turn, nothing ever visible to claim_next() as 'unclaimed'. Added
+    2027-01-01 for the MCP photo-inbox hook (a picture-only ask() call
+    is saved to disk and answered synchronously, see
+    core/photo_inbox.py) -- NOT a shortcut built from enqueue() +
+    mark_done(): those two calls in sequence would briefly leave the
+    row sitting 'unclaimed' and genuinely claimable by a live
+    stay-alive session in between, which is exactly the race this
+    feature has to avoid (a photo-only message must never reach a
+    spawned turn at all). This does the whole thing -- insert,
+    'done' status, reply, a freshly minted reply_guid, completed_at --
+    in ONE statement, so the 'unclaimed' state never exists.
+
+    Same external_id pre-existing-row dedup as enqueue() (return the
+    existing row's id unchanged rather than inserting again) -- kept
+    for interface symmetry even though today's one caller (MCP's
+    ask(), a synchronous request/response call with nothing to dedup
+    across restarts) doesn't pass one."""
+    if not reply:
+        raise ValueError("enqueue_done requires a non-empty reply -- use enqueue otherwise")
+    conn = _connect()
+    if external_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM messages WHERE channel = ? AND external_id = ?",
+            (channel, external_id),
+        ).fetchone()
+        if existing is not None:
+            conn.close()
+            return existing[0]
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO messages (channel, source, payload, status, reply, reply_guid, created_at, "
+        "completed_at, guid, context, answers_ids, external_id) "
+        "VALUES (?, ?, ?, 'done', ?, ?, ?, ?, ?, ?, ?, ?)",
+        (channel, source, json.dumps(payload), reply, envelope.new_guid(), now, now,
          guid or envelope.new_guid(), context, json.dumps(list(answers_ids or [])), external_id),
     )
     conn.commit()
